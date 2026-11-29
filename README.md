@@ -23,6 +23,7 @@ Server hiện có thể lắng nghe TCP, nhận và tách khung từ nhiều k�
 
 - Mỗi khung bắt đầu bằng 4 byte biểu diễn độ dài phần thân theo thứ tự byte mạng (big-endian). Phần thân dài từ 1 đến 16.384 byte. Ví dụ, khung chứa `abc` có dạng hex `00 00 00 03 61 62 63`. Server đóng kết nối gửi độ dài sai ngay khi đọc đủ phần đầu.
 - Server dùng `poll()` cho tối đa 64 kết nối đồng thời. Khi nhận một khung chứa đúng bốn byte ASCII `PING`, server xếp một khung `PONG` vào hàng đợi của chính socket đó. Hai bản tin dùng cùng định dạng phần đầu 4 byte và không kèm ký tự xuống dòng.
+- Client Python gửi phần thân 8 byte gồm `PING` và `request_id` (số nguyên không dấu 4 byte, big-endian). Server trả `PONG` kèm cùng mã. Client dùng mã để ghép phản hồi kể cả khi chúng đến khác thứ tự gửi.
 - Yêu cầu và phản hồi mang mã yêu cầu (`request_id`). Với lệnh chuyển tiếp, server lưu ánh xạ giữa yêu cầu từ client và xác nhận từ thiết bị để trả về đúng phiên. Báo cáo định kỳ có loại bản tin riêng để server xử lý độc lập với lệnh đang chờ.
 - Mỗi kết nối giữ bộ đệm nhận, hàng đợi gửi và vị trí byte đã gửi. Server theo dõi `POLLOUT` khi hàng đợi còn dữ liệu, chỉ đọc đợt tiếp theo trên socket đó sau khi gửi hết. Khi kết nối đóng, server giải phóng socket và xóa trạng thái trước khi dùng lại vị trí đó.
 
@@ -57,6 +58,8 @@ python3 src/client/login.py
 ```
 
 Trên Windows, dùng `python src/client/login.py`. Cửa sổ có tên đăng nhập, mật khẩu được che và nút Đăng nhập. Nhấn nút hoặc Enter để kiểm tra hai trường bắt buộc. Trường chỉ chứa khoảng trắng được xem là bỏ trống. Khi nhập đủ, cửa sổ hiển thị trạng thái kiểm tra dữ liệu. Chức năng xác thực với server đang chờ triển khai.
+
+Nhấn **Gửi PING** để thử kết nối, mặc định tới `127.0.0.1:9000`. Dùng `--host` và `--port` để đổi server. Luồng nền xử lý TCP, còn Tkinter đọc kết quả từ hàng đợi bằng `after()`. Khi server ngắt hoặc quá 3 giây chờ, UI báo lỗi và cho gửi lại. Nút PING dùng được trước khi đăng nhập.
 
 ## Chạy server TCP
 

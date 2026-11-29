@@ -113,6 +113,13 @@ int main(int argc, char **argv)
 
     send_bytes(first, ping, WIRE_SIZE);
     expect_pong(first);
+    const char tagged_ping[] = "\0\0\0\10PING\1\0\377\21";
+    const char tagged_pong[] = "\0\0\0\10PONG\1\0\377\21";
+    char tagged_reply[sizeof(tagged_pong) - 1];
+    send_bytes(first, tagged_ping, sizeof(tagged_ping) - 1);
+    check(recv(first, tagged_reply, sizeof(tagged_reply), MSG_WAITALL) == sizeof(tagged_reply)
+          && memcmp(tagged_reply, tagged_pong, sizeof(tagged_reply)) == 0,
+          "PONG echoes all four request ID bytes");
     send_bytes(first, ping, 2); /* Leave this reader in the middle of a header. */
     send_bytes(second, ping, WIRE_SIZE);
     expect_pong(second);

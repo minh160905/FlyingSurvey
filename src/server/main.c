@@ -16,7 +16,7 @@ enum { READ_BATCH = 4096 };
 struct peer {
     struct frame_reader reader;
     /* One PONG per PING, plus room for a PING begun in the previous read. */
-    uint8_t outgoing[READ_BATCH + FRAME_HEADER_SIZE + 4];
+    uint8_t outgoing[READ_BATCH + FRAME_HEADER_SIZE + 8];
     size_t sent;
     size_t queued;
 };
@@ -24,10 +24,12 @@ struct peer {
 static void received_frame(const uint8_t *payload, size_t length, void *context)
 {
     struct peer *peer = context;
-    if (length == 4 && memcmp(payload, "PING", 4) == 0) {
+    if ((length == 4 || length == 8) && memcmp(payload, "PING", 4) == 0) {
+        uint8_t reply[8] = {'P', 'O', 'N', 'G'};
+        if (length == 8) memcpy(reply + 4, payload + 4, 4);
         peer->queued += frame_encode(peer->outgoing + peer->queued,
                                      sizeof(peer->outgoing) - peer->queued,
-                                     (const uint8_t *)"PONG", 4);
+                                     reply, length);
     }
 }
 
