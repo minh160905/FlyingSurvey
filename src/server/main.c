@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <getopt.h>
 #include <poll.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,20 +11,70 @@
 #include <unistd.h>
 #include "../common/frame.h"
 
+enum { READ_BATCH = 4096 };
+
+struct peer {
+    struct frame_reader reader;
+    /* One PONG per PING, plus room for a PING begun in the previous read. */
+    uint8_t outgoing[READ_BATCH + FRAME_HEADER_SIZE + 4];
+    size_t sent;
+    size_t queued;
+};
+
 static void received_frame(const uint8_t *payload, size_t length, void *context)
 {
-    (void)payload;
-    const int *fd = context;
-    printf("Received frame on fd %d (%zu bytes)\n", *fd, length);
-    fflush(stdout);
+    struct peer *peer = context;
+    if (length == 4 && memcmp(payload, "PING", 4) == 0) {
+        peer->queued += frame_encode(peer->outgoing + peer->queued,
+                                     sizeof(peer->outgoing) - peer->queued,
+                                     (const uint8_t *)"PONG", 4);
+    }
+}
+
+static bool retry_io(void)
+{
+    return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
+}
+
+static bool service_peer(struct pollfd *socket, struct peer *peer)
+{
+    if (socket->revents & (POLLERR | POLLNVAL)) return false;
+
+    if (peer->sent < peer->queued) {
+        ssize_t n = send(socket->fd, peer->outgoing + peer->sent,
+                         peer->queued - peer->sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n < 0) return retry_io();
+        if (n == 0) return false;
+        peer->sent += (size_t)n;
+        if (peer->sent == peer->queued) {
+            peer->sent = peer->queued = 0;
+            socket->events = POLLIN;
+        }
+        return true;
+    }
+
+    uint8_t chunk[READ_BATCH];
+    ssize_t n = recv(socket->fd, chunk, sizeof(chunk), MSG_DONTWAIT);
+    if (n < 0) return retry_io();
+    if (n == 0) {
+        if (peer->reader.used) fprintf(stderr, "server: incomplete frame on fd %d\n", socket->fd);
+        return false;
+    }
+    if (frame_feed(&peer->reader, chunk, (size_t)n, received_frame, peer) < 0) {
+        fprintf(stderr, "server: invalid frame length on fd %d\n", socket->fd);
+        return false;
+    }
+    /* Drain this batch before reading more from this socket. */
+    if (peer->queued) socket->events = POLLOUT;
+    return true;
 }
 
 static int serve(int listener)
 {
     enum { MAX_CLIENTS = 64 };
     struct pollfd sockets[MAX_CLIENTS + 1];
-    struct frame_reader *readers = calloc(MAX_CLIENTS, sizeof(*readers));
-    if (!readers) {
+    struct peer *peers = calloc(MAX_CLIENTS, sizeof(*peers));
+    if (!peers) {
         perror("server: frame buffers");
         return EXIT_FAILURE;
     }
@@ -48,8 +99,7 @@ static int serve(int listener)
                 int slot = 1;
                 while (slot <= MAX_CLIENTS && sockets[slot].fd >= 0) ++slot;
                 if (slot <= MAX_CLIENTS) {
-                    sockets[slot].fd = fd;
-                    readers[slot - 1].used = 0;
+                    sockets[slot] = (struct pollfd){.fd = fd, .events = POLLIN};
                 } else {
                     close(fd);
                 }
@@ -62,26 +112,16 @@ static int serve(int listener)
 
         for (int i = 1; i <= MAX_CLIENTS; ++i) {
             if (!sockets[i].revents) continue;
-            struct frame_reader *reader = &readers[i - 1];
-            uint8_t chunk[4096];
-            ssize_t n = recv(sockets[i].fd, chunk, sizeof(chunk), MSG_DONTWAIT);
-            if (n > 0) {
-                if (frame_feed(reader, chunk, (size_t)n, received_frame,
-                               &sockets[i].fd) == 0) continue;
-                fprintf(stderr, "server: invalid frame length on fd %d\n", sockets[i].fd);
-            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-                continue;
-            } else if (n == 0 && reader->used) {
-                fprintf(stderr, "server: incomplete frame on fd %d\n", sockets[i].fd);
-            }
+            if (service_peer(&sockets[i], &peers[i - 1])) continue;
             close(sockets[i].fd);
-            sockets[i].fd = -1;
+            sockets[i] = (struct pollfd){.fd = -1, .events = POLLIN};
+            peers[i - 1] = (struct peer){0};
         }
     }
     for (int i = 1; i <= MAX_CLIENTS; ++i) {
         if (sockets[i].fd >= 0) close(sockets[i].fd);
     }
-    free(readers);
+    free(peers);
     return EXIT_FAILURE;
 }
 

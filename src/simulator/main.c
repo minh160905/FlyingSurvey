@@ -7,6 +7,46 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include "../common/frame.h"
+
+/* One heartbeat is outstanding at a time. Both messages are fixed-size frames. */
+static int heartbeat_loop(int fd)
+{
+    uint8_t ping[FRAME_HEADER_SIZE + 4], pong[sizeof(ping)];
+    frame_encode(ping, sizeof(ping), (const uint8_t *)"PING", 4);
+    frame_encode(pong, sizeof(pong), (const uint8_t *)"PONG", 4);
+    for (;;) {
+        size_t sent = 0;
+        while (sent < sizeof(ping)) {
+            ssize_t n = send(fd, ping + sent, sizeof(ping) - sent, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                perror("simulator: send PING");
+                return EXIT_FAILURE;
+            }
+            sent += (size_t)n;
+        }
+        uint8_t reply[sizeof(pong)];
+        size_t received = 0;
+        while (received < sizeof(reply)) {
+            ssize_t n = recv(fd, reply + received, sizeof(reply) - received, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                if (n < 0) perror("simulator: recv PONG");
+                else fprintf(stderr, "simulator: server disconnected\n");
+                return EXIT_FAILURE;
+            }
+            received += (size_t)n;
+        }
+        if (memcmp(reply, pong, sizeof(pong)) != 0) {
+            fprintf(stderr, "simulator: expected framed PONG\n");
+            return EXIT_FAILURE;
+        }
+        puts("PONG");
+        fflush(stdout);
+        sleep(1);
+    }
+}
 
 int main(int argc, char *argv[])
 {
@@ -70,8 +110,7 @@ int main(int argc, char *argv[])
     printf("Connected to %s:%ld\n", host, port);
     fflush(stdout);
 
-    /* Keep the device process connected until its protocol loop is implemented. */
-    for (;;) {
-        pause();
-    }
+    int status = heartbeat_loop(connection);
+    close(connection);
+    return status;
 }

@@ -22,9 +22,11 @@ Server hiện có thể lắng nghe TCP, nhận và tách khung từ nhiều k�
 ## Giao thức TCP và xử lý vào/ra
 
 - Mỗi khung bắt đầu bằng 4 byte biểu diễn độ dài phần thân theo thứ tự byte mạng (big-endian). Phần thân dài từ 1 đến 16.384 byte. Ví dụ, khung chứa `abc` có dạng hex `00 00 00 03 61 62 63`. Server đóng kết nối gửi độ dài sai ngay khi đọc đủ phần đầu.
-- Server dùng `poll()` và giữ bộ đệm riêng cho tối đa 64 kết nối đồng thời. Mỗi lần nhận đủ một khung, server ghi số byte của phần thân ra terminal. Chạy `make test-frame` để kiểm tra bộ đóng và tách khung.
+- Server dùng `poll()` cho tối đa 64 kết nối đồng thời. Khi nhận một khung chứa đúng bốn byte ASCII `PING`, server xếp một khung `PONG` vào hàng đợi của chính socket đó. Hai bản tin dùng cùng định dạng phần đầu 4 byte và không kèm ký tự xuống dòng.
 - Yêu cầu và phản hồi mang mã yêu cầu (`request_id`). Với lệnh chuyển tiếp, server lưu ánh xạ giữa yêu cầu từ client và xác nhận từ thiết bị để trả về đúng phiên. Báo cáo định kỳ có loại bản tin riêng để server xử lý độc lập với lệnh đang chờ.
-- Mỗi kết nối có hàng đợi gửi và lưu vị trí đã gửi trong khung đầu hàng đợi. Server theo dõi `POLLOUT` khi còn dữ liệu và tiếp tục từ byte kế tiếp nếu `send()` chỉ ghi được một phần.
+- Mỗi kết nối giữ bộ đệm nhận, hàng đợi gửi và vị trí byte đã gửi. Server theo dõi `POLLOUT` khi hàng đợi còn dữ liệu, chỉ đọc đợt tiếp theo trên socket đó sau khi gửi hết. Khi kết nối đóng, server giải phóng socket và xóa trạng thái trước khi dùng lại vị trí đó.
+
+Chạy `make test-frame` để kiểm tra đóng và tách khung. Chạy `make test-flow` trên Ubuntu/WSL để mở hai client kiểm thử và tiến trình simulator thật. Một client ngắt giữa phần đầu khung, client còn lại tiếp tục nhận đủ các phản hồi và simulator tiếp tục nhận `PONG`. Bài test chạy lại với mỗi lần gửi giới hạn ở 3 byte và định kỳ trả về `EAGAIN`.
 
 ## Bảng tài khoản SQLite
 
@@ -73,7 +75,7 @@ Sau khi chạy `make` và khởi động server, mở terminal khác trong cùng
 ./bin/simulator --host 127.0.0.1 --port 9000
 ```
 
-`--host` nhận địa chỉ IPv4, mặc định là `127.0.0.1`. `--port` là bắt buộc và nhận số từ 1 đến 65535. Simulator in `Connected to ...` khi kết nối thành công và giữ tiến trình chạy đến khi nhấn `Ctrl+C`. Khi kết nối thất bại, chương trình in địa chỉ, cổng cùng lỗi hệ thống ra `stderr`, đóng socket và thoát với mã `1`. Vòng lặp nhận lệnh và gửi báo cáo đang chờ triển khai.
+`--host` nhận địa chỉ IPv4, mặc định là `127.0.0.1`. `--port` là bắt buộc và nhận số từ 1 đến 65535. Simulator gửi `PING` ngay khi kết nối và in `PONG` khi nhận đúng phản hồi. Sau một giây, simulator gửi lượt tiếp theo. Dừng bằng `Ctrl+C`. Khi kết nối thất bại, simulator in lỗi ra `stderr` và thoát với mã `1`.
 
 ## Môi trường và cách chạy demo dự kiến
 
