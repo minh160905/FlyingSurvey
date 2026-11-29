@@ -29,6 +29,23 @@ Server hiện có thể lắng nghe TCP, nhận và tách khung từ nhiều k�
 
 Chạy `make test-frame` để kiểm tra đóng và tách khung. Chạy `make test-flow` trên Ubuntu/WSL để mở hai client kiểm thử và tiến trình simulator thật. Một client ngắt giữa phần đầu khung, client còn lại tiếp tục nhận đủ các phản hồi và simulator tiếp tục nhận `PONG`. Bài test chạy lại với mỗi lần gửi giới hạn ở 3 byte và định kỳ trả về `EAGAIN`.
 
+## Chạy kiểm thử và đo coverage
+
+Trên Ubuntu/WSL với Python 3.11 trở lên, cài công cụ một lần từ terminal:
+
+```bash
+sudo apt install build-essential python3-coverage python3-tk
+```
+
+Từ thư mục dự án, chạy **`make test`**. Lệnh này build server và simulator bằng GCC với `--coverage`, chạy các bài test C, thử `PING/PONG` qua TCP, rồi chạy unit test Python với coverage.py. Mỗi lần chạy tạo số đo mới. Hai báo cáo văn bản gồm:
+
+| Báo cáo | Nội dung |
+| --- | --- |
+| `reports/coverage/c.txt` | Độ phủ dòng và nhánh theo tệp C của server, simulator và bộ xử lý khung dùng chung. |
+| `reports/coverage/python.txt` | Độ phủ dòng và nhánh của client Python, kèm số dòng chưa chạy. |
+
+Có thể chạy riêng `make coverage-build`, `make coverage-c`, `make coverage-python` hoặc `make smoke`. Smoke test dùng cổng loopback tạm và tự dừng các tiến trình khi kết thúc. Trên Linux không có màn hình, bài Tkinter sẽ được bỏ qua. Để chạy cả bài này, cài `xvfb` và `xauth` rồi dùng `xvfb-run -a make test`.
+
 ## Cơ sở dữ liệu SQLite
 
 Schema trong `db/schema.sql` tạo bảng `accounts` gồm `id` làm khóa chính, `username` với ràng buộc `NOT NULL UNIQUE` và `password_hash` với ràng buộc `NOT NULL`. Tên đăng nhập phân biệt chữ hoa/chữ thường theo mặc định của SQLite. Cột `password_hash` dành cho chuỗi băm chứa cả thuật toán, tham số và salt do phần đăng ký tạo ra.

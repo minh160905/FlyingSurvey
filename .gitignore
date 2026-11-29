@@ -1,0 +1,4 @@
+/bin/
+/build/coverage/
+/reports/coverage/
+__pycache__/

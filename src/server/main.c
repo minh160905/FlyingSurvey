@@ -1,7 +1,9 @@
+#define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
 #include <errno.h>
 #include <getopt.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,6 +14,14 @@
 #include "../common/frame.h"
 
 enum { READ_BATCH = 4096 };
+
+static volatile sig_atomic_t stop_requested;
+
+static void request_stop(int signum)
+{
+    (void)signum;
+    stop_requested = 1;
+}
 
 struct peer {
     struct frame_reader reader;
@@ -85,8 +95,9 @@ static int serve(int listener)
         sockets[i] = (struct pollfd){.fd = -1, .events = POLLIN};
     }
 
-    for (;;) {
-        if (poll(sockets, MAX_CLIENTS + 1, -1) < 0) {
+    while (!stop_requested) {
+        /* Bound shutdown latency if SIGTERM arrives just before poll(). */
+        if (poll(sockets, MAX_CLIENTS + 1, 500) < 0) {
             if (errno == EINTR) continue;
             perror("server: poll");
             break;
@@ -124,11 +135,17 @@ static int serve(int listener)
         if (sockets[i].fd >= 0) close(sockets[i].fd);
     }
     free(peers);
-    return EXIT_FAILURE;
+    return stop_requested ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 int main(int argc, char *argv[])
 {
+    struct sigaction action = {.sa_handler = request_stop};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGTERM, &action, NULL) < 0) {
+        perror("server: sigaction");
+        return EXIT_FAILURE;
+    }
     const struct option options[] = {
         {"host", required_argument, NULL, 'H'},
         {"port", required_argument, NULL, 'p'},

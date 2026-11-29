@@ -47,6 +47,7 @@ static FILE *launch(const char *path, const char *port, pid_t *pid)
         if (dup2(output[1], STDOUT_FILENO) < 0) _exit(126);
         close(output[1]);
         execl(path, path, "--port", port, (char *)NULL);
+        perror(path);
         _exit(127);
     }
     close(output[1]);
@@ -58,8 +59,15 @@ static FILE *launch(const char *path, const char *port, pid_t *pid)
 static void expect_line(FILE *stream, const char *prefix)
 {
     char line[128];
-    check(fgets(line, sizeof(line), stream) && strncmp(line, prefix, strlen(prefix)) == 0,
-          prefix);
+    if (!fgets(line, sizeof(line), stream)) {
+        if (ferror(stream)) perror("read child output");
+        else fprintf(stderr, "Child closed stdout before '%s'\n", prefix);
+        exit(EXIT_FAILURE);
+    }
+    if (strncmp(line, prefix, strlen(prefix)) != 0) {
+        fprintf(stderr, "Expected '%s', received '%s'\n", prefix, line);
+        exit(EXIT_FAILURE);
+    }
 }
 
 static int connect_client(void)
