@@ -124,3 +124,53 @@ enum account_result account_change_password(sqlite3 *db, const char *username,
     if (rc != SQLITE_DONE) return ACCOUNT_ERROR;
     return changed == 1 ? ACCOUNT_OK : ACCOUNT_DENIED;
 }
+
+void session_logout(struct account_session *session)
+{
+    OPENSSL_cleanse(session, sizeof(*session));
+}
+
+enum account_result session_login(sqlite3 *db, struct account_session *session,
+                                  const char *username, const char *password)
+{
+    if (!valid_username(username) || !valid_password(password)) return ACCOUNT_DENIED;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT id,password_hash FROM accounts WHERE username=?1", -1, &stmt, NULL) != SQLITE_OK)
+        return ACCOUNT_ERROR;
+    sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_ROW) {
+        sqlite3_finalize(stmt);
+        return rc == SQLITE_DONE ? ACCOUNT_DENIED : ACCOUNT_ERROR;
+    }
+    const unsigned char *hash = sqlite3_column_text(stmt, 1);
+    int matches = hash && verify_password(password, (const char *)hash);
+    sqlite3_int64 id = sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
+    if (!matches || id <= 0) return ACCOUNT_DENIED;
+    session->account_id = id;
+    strcpy(session->username, username);
+    return ACCOUNT_OK;
+}
+
+enum account_result session_check_owner(sqlite3 *db, const struct account_session *session,
+                                        const char *device_id)
+{
+    if (!session->account_id || !device_id || !*device_id) return ACCOUNT_DENIED;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM devices WHERE id=?1 AND owner_id=?2", -1, &stmt, NULL) != SQLITE_OK)
+        return ACCOUNT_ERROR;
+    sqlite3_bind_text(stmt, 1, device_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, session->account_id);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc == SQLITE_ROW) return ACCOUNT_OK;
+    return rc == SQLITE_DONE ? ACCOUNT_DENIED : ACCOUNT_ERROR;
+}
+
+enum account_result session_change_password(sqlite3 *db, const struct account_session *session,
+                                            const char *current, const char *replacement)
+{
+    if (!session->account_id) return ACCOUNT_DENIED;
+    return account_change_password(db, session->username, current, replacement);
+}
