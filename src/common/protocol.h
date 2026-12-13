@@ -15,6 +15,8 @@ enum {
 /* Standard 4-byte ASCII opcodes shared between server, client, and simulator. */
 #define PROTO_OP_PING "PING"
 #define PROTO_OP_PONG "PONG"
+/* REGI and LOGI carry username\0password\0; PASS carries
+ * current_password\0new_password\0. LOGO has an empty body. */
 #define PROTO_OP_REGISTER "REGI"
 #define PROTO_OP_LOGIN "LOGI"
 #define PROTO_OP_LOGOUT "LOGO"

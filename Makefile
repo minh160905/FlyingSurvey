@@ -11,13 +11,13 @@ SERVER := $(wildcard src/server/*.c) $(COMMON)
 SIMULATOR := $(wildcard src/simulator/*.c) $(COMMON)
 APP_SOURCES := $(sort $(SERVER) $(SIMULATOR))
 SERVER_OBJECTS := $(addprefix $(OBJ_DIR)/,$(SERVER:.c=.o))
-UNIT_NAMES := frame protocol account_service session devices schedule router telemetry
+UNIT_NAMES := frame protocol account_service account_tcp session devices schedule router telemetry
 UNIT_BINS := $(addprefix $(BIN_DIR)/test_,$(UNIT_NAMES))
 SERVER_LIBS := -lsqlite3 -lcrypto
 MATH_LIBS := -lm
 
 .PHONY: all test test-c test-python test-frame test-accounts test-flow smoke \
-        coverage-build coverage-c coverage-python
+        test-auth coverage-build coverage-c coverage-python
 all: $(BIN_DIR)/server $(BIN_DIR)/simulator
 
 $(BIN_DIR)/server: $(SERVER_OBJECTS)
@@ -26,7 +26,7 @@ $(BIN_DIR)/server_short_write: $(filter-out $(OBJ_DIR)/src/server/main.o,$(SERVE
 $(BIN_DIR)/server_short_write: $(OBJ_DIR)/tests/server_short_write.o $(OBJ_DIR)/tests/short_write.o
 $(BIN_DIR)/test_flow: $(OBJ_DIR)/tests/test_flow.o
 
-$(BIN_DIR)/server $(BIN_DIR)/server_short_write $(BIN_DIR)/test_account_service: private EXTRA_LIBS := $(SERVER_LIBS)
+$(BIN_DIR)/server $(BIN_DIR)/server_short_write $(BIN_DIR)/test_account_service $(BIN_DIR)/test_account_tcp: private EXTRA_LIBS := $(SERVER_LIBS)
 $(BIN_DIR)/server $(BIN_DIR)/simulator $(BIN_DIR)/server_short_write $(BIN_DIR)/test_flow $(UNIT_BINS):
 	mkdir -p $(@D)
 	$(CC) $(LDFLAGS) $(COVERAGE_FLAGS) -o $@ $^ $(EXTRA_LIBS) $(MATH_LIBS) $(LDLIBS)
@@ -35,6 +35,7 @@ $(UNIT_BINS): $(BIN_DIR)/%: $(OBJ_DIR)/tests/%.o
 $(BIN_DIR)/test_frame: $(OBJ_DIR)/src/common/frame.o
 $(BIN_DIR)/test_protocol: $(OBJ_DIR)/src/common/protocol.o
 $(BIN_DIR)/test_account_service: $(OBJ_DIR)/src/server/accounts.o
+$(BIN_DIR)/test_account_tcp: $(addprefix $(OBJ_DIR)/src/server/,account_tcp.o accounts.o session.o)
 $(BIN_DIR)/test_session: $(OBJ_DIR)/src/server/session.o
 $(BIN_DIR)/test_devices: $(OBJ_DIR)/src/server/devices.o
 $(BIN_DIR)/test_schedule: $(OBJ_DIR)/src/server/schedule.o
@@ -48,6 +49,14 @@ $(OBJ_DIR)/%.o: %.c Makefile
 $(OBJ_DIR)/tests/server_short_write.o: src/server/main.c Makefile
 	mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(COVERAGE_FLAGS) -Dsend=test_short_send -MMD -MP -c $< -o $@
+
+$(OBJ_DIR)/src/server/account_tcp.o: private override CPPFLAGS += -I$(OBJ_DIR)/db
+$(OBJ_DIR)/src/server/account_tcp.o: $(OBJ_DIR)/db/schema_sql.h
+
+$(OBJ_DIR)/db/schema_sql.h: db/schema.sql Makefile
+	mkdir -p $(@D)
+	$(PYTHON) -c 'import json, pathlib, sys; print("static const char survey_schema_sql[] =", json.dumps(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")), ";")' $< > $@.tmp
+	mv $@.tmp $@
 
 OBJECT_SOURCES := $(APP_SOURCES) $(wildcard tests/*.c)
 -include $(addprefix $(OBJ_DIR)/,$(OBJECT_SOURCES:.c=.d)) $(OBJ_DIR)/tests/server_short_write.d
@@ -65,7 +74,10 @@ test-flow: all $(BIN_DIR)/test_flow $(BIN_DIR)/server_short_write
 smoke: all
 	$(PYTHON) -B tests/smoke_ping.py ./$(BIN_DIR)/server ./$(BIN_DIR)/simulator
 
-test-c: $(UNIT_BINS) test-flow smoke
+test-auth: all
+	$(PYTHON) -B tests/integration_auth.py ./$(BIN_DIR)/server
+
+test-c: $(UNIT_BINS) test-flow smoke test-auth
 	@set -e; for binary in $(UNIT_BINS); do ./$$binary; done
 
 test-python:

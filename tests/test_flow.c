@@ -36,7 +36,7 @@ static void check(int ok, const char *step)
     }
 }
 
-static FILE *launch(const char *path, const char *port, pid_t *pid)
+static FILE *launch(const char *path, const char *port, pid_t *pid, int is_server)
 {
     int output[2];
     check(pipe(output) == 0, "create output pipe");
@@ -46,7 +46,11 @@ static FILE *launch(const char *path, const char *port, pid_t *pid)
         close(output[0]);
         if (dup2(output[1], STDOUT_FILENO) < 0) _exit(126);
         close(output[1]);
-        execl(path, path, "--port", port, (char *)NULL);
+        if (is_server) {
+            execl(path, path, "--port", port, "--db", ":memory:", (char *)NULL);
+        } else {
+            execl(path, path, "--port", port, (char *)NULL);
+        }
         perror(path);
         _exit(127);
     }
@@ -111,11 +115,11 @@ int main(int argc, char **argv)
     snprintf(port, sizeof(port), "%u", (unsigned)ntohs(address.sin_port));
     close(probe);
 
-    FILE *server_log = launch(argv[1], port, &server);
+    FILE *server_log = launch(argv[1], port, &server, 1);
     expect_line(server_log, "Listening on ");
     int first = connect_client();
     int second = connect_client();
-    FILE *sim_log = launch(argv[2], port, &simulator);
+    FILE *sim_log = launch(argv[2], port, &simulator, 0);
     expect_line(sim_log, "Connected to ");
     expect_line(sim_log, "PONG\n");
 

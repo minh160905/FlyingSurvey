@@ -10,10 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #include "../common/frame.h"
+#include "account_tcp.h"
 
-enum { READ_BATCH = 4096 };
+enum { READ_BATCH = 4096, STATUS_SIZE = PROTO_HEADER_SIZE + 4 };
 
 static volatile sig_atomic_t stop_requested;
 
@@ -25,22 +27,52 @@ static void request_stop(int signum)
 
 struct peer {
     struct frame_reader reader;
-    /* One PONG per PING, plus room for a PING begun in the previous read. */
-    uint8_t outgoing[READ_BATCH + FRAME_HEADER_SIZE + 8];
+    /* A status reply is at most four bytes larger than a tagged request.
+     * Leave room for a reply to a frame begun in the previous read. */
+    uint8_t outgoing[2 * READ_BATCH + FRAME_HEADER_SIZE + STATUS_SIZE];
     size_t sent;
     size_t queued;
+    bool queue_full;
+};
+
+struct received_context {
+    struct account_tcp *accounts;
+    struct peer *peer;
+    int fd;
 };
 
 static void received_frame(const uint8_t *payload, size_t length, void *context)
 {
-    struct peer *peer = context;
-    if ((length == 4 || length == 8) && memcmp(payload, "PING", 4) == 0) {
-        uint8_t reply[8] = {'P', 'O', 'N', 'G'};
-        if (length == 8) memcpy(reply + 4, payload + 4, 4);
-        peer->queued += frame_encode(peer->outgoing + peer->queued,
-                                     sizeof(peer->outgoing) - peer->queued,
-                                     reply, length);
+    struct received_context *received = context;
+    struct peer *peer = received->peer;
+    if (peer->queue_full) return;
+
+    uint8_t reply[STATUS_SIZE];
+    size_t reply_len;
+    if ((length == PROTO_OPCODE_SIZE || length == PROTO_HEADER_SIZE) &&
+        memcmp(payload, PROTO_OP_PING, PROTO_OPCODE_SIZE) == 0) {
+        memcpy(reply, PROTO_OP_PONG, PROTO_OPCODE_SIZE);
+        memcpy(reply + PROTO_OPCODE_SIZE, payload + PROTO_OPCODE_SIZE,
+               length - PROTO_OPCODE_SIZE);
+        reply_len = length;
+    } else {
+        struct proto_header header;
+        const uint8_t *body;
+        size_t body_len;
+        if (proto_decode_message(payload, length, &header, &body, &body_len) != 0) return;
+        enum proto_status status = PROTO_ERR_INTERNAL;
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+            status = account_tcp_dispatch(received->accounts, received->fd, now.tv_sec,
+                                          &header, body, body_len);
+        }
+        reply_len = proto_encode_response(reply, sizeof(reply), header.request_id, status, NULL);
     }
+
+    size_t queued = frame_encode(peer->outgoing + peer->queued,
+                                 sizeof(peer->outgoing) - peer->queued, reply, reply_len);
+    peer->queued += queued;
+    peer->queue_full = queued == 0;
 }
 
 static bool retry_io(void)
@@ -48,7 +80,7 @@ static bool retry_io(void)
     return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
 }
 
-static bool service_peer(struct pollfd *socket, struct peer *peer)
+static bool service_peer(struct pollfd *socket, struct peer *peer, struct account_tcp *accounts)
 {
     if (socket->revents & (POLLERR | POLLNVAL)) return false;
 
@@ -72,18 +104,19 @@ static bool service_peer(struct pollfd *socket, struct peer *peer)
         if (peer->reader.used) fprintf(stderr, "server: incomplete frame on fd %d\n", socket->fd);
         return false;
     }
-    if (frame_feed(&peer->reader, chunk, (size_t)n, received_frame, peer) < 0) {
+    struct received_context received = {.accounts = accounts, .peer = peer, .fd = socket->fd};
+    if (frame_feed(&peer->reader, chunk, (size_t)n, received_frame, &received) < 0) {
         fprintf(stderr, "server: invalid frame length on fd %d\n", socket->fd);
         return false;
     }
     /* Drain this batch before reading more from this socket. */
     if (peer->queued) socket->events = POLLOUT;
-    return true;
+    return !peer->queue_full;
 }
 
-static int serve(int listener)
+static int serve(int listener, struct account_tcp *accounts)
 {
-    enum { MAX_CLIENTS = 64 };
+    enum { MAX_CLIENTS = SESSION_MAX_ACTIVE };
     struct pollfd sockets[MAX_CLIENTS + 1];
     struct peer *peers = calloc(MAX_CLIENTS, sizeof(*peers));
     if (!peers) {
@@ -125,7 +158,8 @@ static int serve(int listener)
 
         for (int i = 1; i <= MAX_CLIENTS; ++i) {
             if (!sockets[i].revents) continue;
-            if (service_peer(&sockets[i], &peers[i - 1])) continue;
+            if (service_peer(&sockets[i], &peers[i - 1], accounts)) continue;
+            session_revoke(&accounts->sessions, sockets[i].fd);
             close(sockets[i].fd);
             sockets[i] = (struct pollfd){.fd = -1, .events = POLLIN};
             peers[i - 1] = (struct peer){0};
@@ -142,17 +176,19 @@ int main(int argc, char *argv[])
 {
     struct sigaction action = {.sa_handler = request_stop};
     sigemptyset(&action.sa_mask);
-    if (sigaction(SIGTERM, &action, NULL) < 0) {
+    if (sigaction(SIGTERM, &action, NULL) < 0 || sigaction(SIGINT, &action, NULL) < 0) {
         perror("server: sigaction");
         return EXIT_FAILURE;
     }
     const struct option options[] = {
         {"host", required_argument, NULL, 'H'},
         {"port", required_argument, NULL, 'p'},
+        {"db", required_argument, NULL, 'd'},
         {0, 0, NULL, 0},
     };
     const char *host = "127.0.0.1";
     const char *port_text = NULL;
+    const char *db_path = "flying-survey.db";
     int option;
 
     while ((option = getopt_long(argc, argv, "", options, NULL)) != -1) {
@@ -163,13 +199,16 @@ int main(int argc, char *argv[])
         case 'p':
             port_text = optarg;
             break;
+        case 'd':
+            db_path = optarg;
+            break;
         default:
             return EXIT_FAILURE;
         }
     }
 
     if (port_text == NULL || optind != argc) {
-        fprintf(stderr, "Usage: %s [--host IPv4] --port PORT\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--host IPv4] --port PORT [--db PATH]\n", argv[0]);
         return EXIT_FAILURE;
     }
 
@@ -208,10 +247,17 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    struct account_tcp accounts;
+    if (account_tcp_open(&accounts, db_path) < 0) {
+        close(listener);
+        return EXIT_FAILURE;
+    }
+
     printf("Listening on %s:%ld\n", host, port);
     fflush(stdout);
 
-    int status = serve(listener);
+    int status = serve(listener, &accounts);
     close(listener);
+    sqlite3_close(accounts.db);
     return status;
 }

@@ -2,7 +2,12 @@ import socket
 import struct
 import time
 import unittest
+from unittest.mock import patch
 
+from src.client.protocol import (
+    OP_LOGIN, OP_LOGOUT, OP_PASSWD, OP_REGISTER, OP_RESPONSE,
+    ProtoStatus, encode_account_fields, encode_response_body,
+)
 from src.client.transport import TcpClient, encode_frame
 
 
@@ -87,7 +92,7 @@ class TransportTests(LoopbackTest):
 
 
 class WindowTest(LoopbackTest):
-    def test_ping_and_edit_while_server_stops(self):
+    def make_window(self, *, timeout=3.0):
         try:
             import tkinter as tk
         except ImportError:
@@ -99,14 +104,30 @@ class WindowTest(LoopbackTest):
             self.skipTest(str(exc))
         root.withdraw()
         self.addCleanup(root.destroy)
-        window = LoginWindow(root, *self.address)
+        window = LoginWindow(root, *self.address, timeout=timeout)
+        return root, window
+
+    def wait_for(self, root, predicate):
+        deadline = time.monotonic() + 4
+        while not predicate() and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.01)
+        self.assertTrue(predicate())
+
+    def reply_to_account(self, peer, root, window, opcode, status, *fields):
+        request_id, _, _ = window.pending_account
+        tag = struct.pack("!I", request_id)
+        body = encode_account_fields(*fields) if fields else b""
+        wire = encode_frame(opcode + tag + body)
+        self.assertEqual(read_exact(peer, len(wire)), wire)
+        peer.sendall(encode_frame(OP_RESPONSE + tag + encode_response_body(status)))
+        self.wait_for(root, lambda: window.pending_account is None)
+
+    def test_ping_and_edit_while_server_stops(self):
+        root, window = self.make_window()
 
         def wait_until_done():
-            deadline = time.monotonic() + 4
-            while window.pending_ping is not None and time.monotonic() < deadline:
-                root.update()
-                time.sleep(0.01)
-            self.assertIsNone(window.pending_ping)
+            self.wait_for(root, lambda: window.pending_ping is None)
             self.assertTrue(window.ping_button.instate(["!disabled"]))
 
         window.ping_button.invoke()
@@ -127,7 +148,81 @@ class WindowTest(LoopbackTest):
         self.assertIn("Mất kết nối", window.network_status.get())
         window.password_entry.insert(0, "example")
         window.submit_button.invoke()
-        self.assertIn("Đã nhập đủ", window.status.get())
+        self.assertIn("Đang chờ", window.status.get())
+        self.wait_for(root, lambda: window.pending_account is None)
+        self.assertIn("Mất kết nối", window.status.get())
         window.ping_button.invoke()
         wait_until_done()
         self.assertIn("Mất kết nối", window.network_status.get())
+
+    def test_registration_login_password_change_logout_and_disconnect(self):
+        root, window = self.make_window()
+        window.submit_button.invoke()
+        self.assertIn("Vui lòng nhập", window.username_error.get())
+        window.username.set("pilot_1")
+        window.submit_button.invoke()
+        self.assertIn("Vui lòng nhập", window.password_error.get())
+
+        window.password.set("initial_password")
+        window.register_button.invoke()
+        self.assertTrue(window.submit_button.instate(["disabled"]))
+        peer = self.connect_peer()
+
+        def reply(opcode, status, *fields):
+            self.reply_to_account(peer, root, window, opcode, status, *fields)
+
+        reply(OP_REGISTER, ProtoStatus.OK, "pilot_1", "initial_password")
+        self.assertIn("Đăng ký thành công", window.status.get())
+        self.assertEqual(window.password.get(), "")
+
+        window.password.set("wrong_password")
+        window.submit_button.invoke()
+        reply(OP_LOGIN, ProtoStatus.UNAUTHORIZED, "pilot_1", "wrong_password")
+        self.assertIn("không đúng", window.status.get())
+        self.assertIsNone(window.dashboard)
+
+        window.password.set("initial_password")
+        window.submit_button.invoke()
+        reply(OP_LOGIN, ProtoStatus.OK, "pilot_1", "initial_password")
+        self.assertIs(window.dashboard.client, window.client)
+
+        with patch("src.client.login.simpledialog.askstring",
+                   side_effect=["initial_password", "changed_password", "changed_password"]):
+            window.change_password()
+        reply(OP_PASSWD, ProtoStatus.OK, "initial_password", "changed_password")
+        self.assertIn("Đã đổi mật khẩu", window.status.get())
+
+        window.logout()
+        reply(OP_LOGOUT, ProtoStatus.OK)
+        self.assertIn("Đã đăng xuất", window.status.get())
+        self.assertIsNone(window.dashboard)
+
+        window.password.set("changed_password")
+        window.submit_button.invoke()
+        reply(OP_LOGIN, ProtoStatus.OK, "pilot_1", "changed_password")
+        self.assertIsNotNone(window.dashboard)
+        peer.close()
+        self.wait_for(root, lambda: window.dashboard is None)
+        self.assertIn("Vui lòng đăng nhập lại", window.status.get())
+
+    def test_login_timeout_discards_connection_before_retry(self):
+        root, window = self.make_window(timeout=0.7)
+        credentials = ("pilot_1", "initial_password")
+        window.username.set(credentials[0])
+        window.password.set(credentials[1])
+        previous_client = window.client
+        window.submit_button.invoke()
+        stale_peer = self.connect_peer()
+        request_id, _, _ = window.pending_account
+        payload = OP_LOGIN + struct.pack("!I", request_id) + encode_account_fields(*credentials)
+        self.assertEqual(read_exact(stale_peer, len(payload) + 4), encode_frame(payload))
+        self.wait_for(root, lambda: window.pending_account is None)
+        self.assertIn("Hết thời gian", window.status.get())
+        self.assertIsNone(window.dashboard)
+        self.assertIsNot(window.client, previous_client)
+
+        window.submit_button.invoke()
+        peer = self.connect_peer()
+        self.reply_to_account(peer, root, window, OP_LOGIN, ProtoStatus.OK, *credentials)
+        self.assertIs(window.dashboard.client, window.client)
+        self.assertEqual(stale_peer.recv(1), b"")

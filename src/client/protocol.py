@@ -107,6 +107,13 @@ def decode_response_body(body: bytes) -> ResponseBody:
     return ResponseBody(status=status, detail=detail)
 
 
+def encode_account_fields(first: str, second: str) -> bytes:
+    """Encode the two UTF-8 fields in REGI, LOGI and PASS."""
+    if "\x00" in first or "\x00" in second:
+        raise ValueError("Thông tin tài khoản chứa ký tự không hợp lệ.")
+    return first.encode("utf-8") + b"\x00" + second.encode("utf-8") + b"\x00"
+
+
 def encode_power_command(device_id: str, power_on: bool) -> bytes:
     return _POWER_STRUCT.pack(_pack_fixed_ascii(device_id, 32, "Mã thiết bị"), 1 if power_on else 0)
 

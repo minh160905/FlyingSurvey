@@ -39,6 +39,7 @@ class Result:
     request_id: int | None
     payload: bytes = b""
     error: str = ""
+    disconnected: bool = False
 
 
 class TcpClient:
@@ -125,7 +126,7 @@ class TcpClient:
                     if isinstance(exc, TimeoutError):
                         reason = "Hết thời gian chờ kết nối hoặc gửi."
                     for request_id in pending or (None,):
-                        self.results.put(Result(request_id, error=reason))
+                        self.results.put(Result(request_id, error=reason, disconnected=True))
                     pending.clear()
                     buffer.clear()
                     if sock is not None:

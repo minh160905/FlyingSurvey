@@ -11,9 +11,9 @@ from time import monotonic
 
 
 @contextmanager
-def running(binary, port):
+def running(binary, port, *options):
     with subprocess.Popen(
-        [binary, "--host", "127.0.0.1", "--port", str(port)],
+        [binary, "--host", "127.0.0.1", "--port", str(port), *options],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     ) as process:
         try:
@@ -46,7 +46,7 @@ def smoke(server_binary, simulator_binary):
         probe.bind(("127.0.0.1", 0))
         address = probe.getsockname()
     port = address[1]
-    with running(server_binary, port) as server:
+    with running(server_binary, port, "--db", ":memory:") as server:
         wait_for_line(server, f"Listening on 127.0.0.1:{port}".encode())
         with socket.create_connection(address, timeout=5) as client:
             wire = struct.Struct("!I4sI")
