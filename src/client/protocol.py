@@ -114,6 +114,49 @@ def encode_account_fields(first: str, second: str) -> bytes:
     return first.encode("utf-8") + b"\x00" + second.encode("utf-8") + b"\x00"
 
 
+def encode_device_fields(device_id: str, name: str) -> bytes:
+    """Encode device_id\\0name\\0 for DADD and DMOD."""
+    dev_id = device_id.strip()
+    dev_name = name.strip()
+    if not dev_id or len(dev_id.encode("utf-8")) >= 32 or "\x00" in dev_id:
+        raise ValueError("Mã thiết bị không hợp lệ.")
+    if not dev_name or len(dev_name.encode("utf-8")) >= 64 or "\x00" in dev_name:
+        raise ValueError("Tên thiết bị không hợp lệ.")
+    return dev_id.encode("utf-8") + b"\x00" + dev_name.encode("utf-8") + b"\x00"
+
+
+def encode_device_id(device_id: str) -> bytes:
+    """Encode a fixed 32-byte NUL-padded device_id for DDEL, DGET, and WGET."""
+    return _pack_fixed_ascii(device_id, 32, "Mã thiết bị")
+
+
+def parse_device_list(detail: str) -> list[tuple[str, str, str]]:
+    """Parse 'id:name:STATE;...' detail returned by DLST."""
+    if not detail.strip():
+        return []
+    result = []
+    for item in detail.split(";"):
+        parts = item.split(":", 2)
+        if len(parts) == 3:
+            result.append((parts[0], parts[1], parts[2]))
+    return result
+
+
+def parse_waypoint_list(device_id: str, detail: str) -> list[Waypoint]:
+    """Parse 'pos,lat,lon;...' detail returned by WGET."""
+    if not detail.strip():
+        return []
+    waypoints = []
+    for item in detail.split(";"):
+        parts = item.split(",")
+        if len(parts) == 3:
+            waypoints.append(
+                Waypoint(device_id, int(parts[0]), float(parts[1]), float(parts[2]))
+            )
+    waypoints.sort(key=lambda wp: wp.position)
+    return waypoints
+
+
 def encode_power_command(device_id: str, power_on: bool) -> bytes:
     return _POWER_STRUCT.pack(_pack_fixed_ascii(device_id, 32, "Mã thiết bị"), 1 if power_on else 0)
 

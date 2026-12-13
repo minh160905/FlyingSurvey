@@ -8,10 +8,14 @@ from src.client.protocol import (
     decode_telemetry,
     decode_waypoint,
     encode_control_command,
+    encode_device_fields,
+    encode_device_id,
     encode_power_command,
     encode_response_body,
     encode_telemetry,
     encode_waypoint,
+    parse_device_list,
+    parse_waypoint_list,
 )
 
 
@@ -71,6 +75,18 @@ class ClientProtocolTests(unittest.TestCase):
             encode_waypoint(Waypoint("SIM-01", 0, 21.0, 105.0))
         with self.assertRaises(ValueError):
             encode_waypoint(Waypoint("SIM-01", 1, 95.0, 105.0))
+
+    def test_device_fields_and_list_parsers(self):
+        self.assertEqual(encode_device_fields("SIM-01", "Drone 1"), b"SIM-01\x00Drone 1\x00")
+        self.assertEqual(len(encode_device_id("SIM-01")), 32)
+        self.assertEqual(
+            parse_device_list("SIM-01:Drone 1:ONLINE;SIM-02:Drone 2:OFFLINE"),
+            [("SIM-01", "Drone 1", "ONLINE"), ("SIM-02", "Drone 2", "OFFLINE")],
+        )
+        wps = parse_waypoint_list("SIM-01", "2,21.03,105.85;1,21.02,105.84")
+        self.assertEqual([wp.position for wp in wps], [1, 2])
+        with self.assertRaises(ValueError):
+            encode_device_fields("", "Drone 1")
 
 
 if __name__ == "__main__":

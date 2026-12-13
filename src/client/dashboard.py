@@ -6,30 +6,75 @@ from tkinter import ttk
 
 if __package__:
     from .protocol import (
+        OP_DEV_ADD,
         OP_DEV_CONTROL,
+        OP_DEV_DELETE,
+        OP_DEV_GET,
+        OP_DEV_LIST,
         OP_DEV_POWER,
+        OP_DEV_UPDATE,
+        OP_RESPONSE,
+        OP_TELEMETRY,
         OP_WP_ADD,
         OP_WP_DELETE,
+        OP_WP_LIST,
+        OP_WP_UPDATE,
+        ProtoStatus,
         TelemetryReport,
         Waypoint,
+        decode_response_body,
+        decode_telemetry,
         encode_control_command,
+        encode_device_fields,
+        encode_device_id,
         encode_power_command,
         encode_waypoint,
+        parse_device_list,
+        parse_waypoint_list,
     )
     from .transport import TcpClient
 else:
     from protocol import (
+        OP_DEV_ADD,
         OP_DEV_CONTROL,
+        OP_DEV_DELETE,
+        OP_DEV_GET,
+        OP_DEV_LIST,
         OP_DEV_POWER,
+        OP_DEV_UPDATE,
+        OP_RESPONSE,
+        OP_TELEMETRY,
         OP_WP_ADD,
         OP_WP_DELETE,
+        OP_WP_LIST,
+        OP_WP_UPDATE,
+        ProtoStatus,
         TelemetryReport,
         Waypoint,
+        decode_response_body,
+        decode_telemetry,
         encode_control_command,
+        encode_device_fields,
+        encode_device_id,
         encode_power_command,
         encode_waypoint,
+        parse_device_list,
+        parse_waypoint_list,
     )
     from transport import TcpClient
+
+
+STATUS_MESSAGES = {
+    ProtoStatus.OK: "Thành công",
+    ProtoStatus.INVALID: "Dữ liệu không hợp lệ",
+    ProtoStatus.UNAUTHORIZED: "Phiên đăng nhập không hợp lệ",
+    ProtoStatus.FORBIDDEN: "Không có quyền thao tác thiết bị này",
+    ProtoStatus.NOT_FOUND: "Không tìm thấy thiết bị hoặc chặng bay",
+    ProtoStatus.CONFLICT: "Mã thiết bị hoặc thứ tự chặng đã tồn tại",
+    ProtoStatus.OFFLINE: "Thiết bị đang ngoại tuyến",
+    ProtoStatus.TIMEOUT: "Hết thời gian chờ thiết bị xác nhận",
+    ProtoStatus.INTERNAL: "Lỗi máy chủ nội bộ",
+}
 
 
 class DashboardWindow(ttk.Frame):
@@ -43,6 +88,7 @@ class DashboardWindow(ttk.Frame):
         self.client = client if client is not None else TcpClient(host, port, timeout)
 
         self.device_id = tk.StringVar(master=master, value="SIM-01")
+        self.device_name = tk.StringVar(master=master, value="Thiết bị khảo sát 01")
         self.speed_text = tk.StringVar(master=master, value="10.0")
         self.altitude_text = tk.StringVar(master=master, value="60.0")
         self.wp_pos_text = tk.StringVar(master=master, value="1")
@@ -53,6 +99,7 @@ class DashboardWindow(ttk.Frame):
 
         self.devices: list[str] = ["SIM-01"]
         self.waypoints: dict[str, list[Waypoint]] = {"SIM-01": []}
+        self.pending_requests: dict[int, tuple[bytes, str]] = {}
 
         self._build_device_panel()
         self._build_waypoint_panel()
@@ -69,21 +116,31 @@ class DashboardWindow(ttk.Frame):
         ttk.Label(frame, text="Mã thiết bị").grid(row=0, column=0, sticky="w")
         ttk.Entry(frame, textvariable=self.device_id).grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
+        ttk.Label(frame, text="Tên thiết bị").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Entry(frame, textvariable=self.device_name).grid(
+            row=1, column=1, sticky="ew", padx=(6, 0), pady=(6, 0)
+        )
+
         btn_row = ttk.Frame(frame)
-        btn_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 8))
-        ttk.Button(btn_row, text="Thêm thiết bị", command=self.add_device).pack(side="left", padx=(0, 4))
-        ttk.Button(btn_row, text="Xóa thiết bị", command=self.remove_device).pack(side="left")
+        btn_row.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 4))
+        ttk.Button(btn_row, text="Thêm", command=self.add_device).pack(side="left", padx=(0, 4))
+        ttk.Button(btn_row, text="Sửa tên", command=self.update_device).pack(side="left", padx=(0, 4))
+        ttk.Button(btn_row, text="Xóa", command=self.remove_device).pack(side="left", padx=(0, 4))
+        ttk.Button(btn_row, text="Danh sách", command=self.fetch_devices).pack(side="left", padx=(0, 4))
+        ttk.Button(btn_row, text="Chi tiết", command=self.fetch_device_info).pack(side="left")
 
-        ttk.Label(frame, text="Tốc độ (m/s)").grid(row=2, column=0, sticky="w")
-        ttk.Entry(frame, textvariable=self.speed_text).grid(row=2, column=1, sticky="ew", padx=(6, 0))
-
-        ttk.Label(frame, text="Độ cao (m)").grid(row=3, column=0, sticky="w", pady=(6, 0))
-        ttk.Entry(frame, textvariable=self.altitude_text).grid(
+        ttk.Label(frame, text="Tốc độ (m/s)").grid(row=3, column=0, sticky="w", pady=(6, 0))
+        ttk.Entry(frame, textvariable=self.speed_text).grid(
             row=3, column=1, sticky="ew", padx=(6, 0), pady=(6, 0)
         )
 
+        ttk.Label(frame, text="Độ cao (m)").grid(row=4, column=0, sticky="w", pady=(6, 0))
+        ttk.Entry(frame, textvariable=self.altitude_text).grid(
+            row=4, column=1, sticky="ew", padx=(6, 0), pady=(6, 0)
+        )
+
         ctrl_row = ttk.Frame(frame)
-        ctrl_row.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        ctrl_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         ttk.Button(ctrl_row, text="Bật thiết bị", command=lambda: self.send_power(True)).pack(
             side="left", padx=(0, 4)
         )
@@ -115,7 +172,10 @@ class DashboardWindow(ttk.Frame):
         ttk.Button(wp_row, text="Thêm/Sửa chặng", command=self.save_waypoint).pack(
             side="left", padx=(0, 4)
         )
-        ttk.Button(wp_row, text="Xóa chặng", command=self.delete_waypoint).pack(side="left")
+        ttk.Button(wp_row, text="Xóa chặng", command=self.delete_waypoint).pack(
+            side="left", padx=(0, 4)
+        )
+        ttk.Button(wp_row, text="Tải lịch bay", command=self.fetch_waypoints).pack(side="left")
 
     def _build_telemetry_panel(self):
         frame = ttk.LabelFrame(self, text="Báo cáo môi trường & Trạng thái", padding=10)
@@ -125,28 +185,74 @@ class DashboardWindow(ttk.Frame):
             sticky="w", pady=(6, 0)
         )
 
+    def _send(self, opcode: bytes, body: bytes, dev_id: str) -> int:
+        req_id = self.client.request(opcode, body)
+        self.pending_requests[req_id] = (opcode, dev_id)
+        return req_id
+
     def add_device(self):
         dev_id = self.device_id.get().strip()
+        name = self.device_name.get().strip() or dev_id
         if not dev_id:
             self.status.set("Vui lòng nhập mã thiết bị.")
             return False
         if dev_id in self.devices:
             self.status.set(f"Thiết bị {dev_id} đã tồn tại.")
             return False
+        try:
+            body = encode_device_fields(dev_id, name)
+        except ValueError as exc:
+            self.status.set(str(exc))
+            return False
         self.devices.append(dev_id)
         self.waypoints.setdefault(dev_id, [])
-        self.status.set(f"Đã thêm thiết bị {dev_id}.")
+        req_id = self._send(OP_DEV_ADD, body, dev_id)
+        self.status.set(f"Đã gửi yêu cầu thêm thiết bị {dev_id} (#{req_id}).")
         return True
+
+    def update_device(self):
+        dev_id = self.device_id.get().strip()
+        name = self.device_name.get().strip()
+        try:
+            body = encode_device_fields(dev_id, name)
+        except ValueError as exc:
+            self.status.set(str(exc))
+            return None
+        req_id = self._send(OP_DEV_UPDATE, body, dev_id)
+        self.status.set(f"Đã gửi yêu cầu cập nhật thiết bị {dev_id} (#{req_id}).")
+        return req_id
 
     def remove_device(self):
         dev_id = self.device_id.get().strip()
         if dev_id not in self.devices:
             self.status.set(f"Không tìm thấy thiết bị {dev_id}.")
             return False
+        try:
+            body = encode_device_id(dev_id)
+        except ValueError as exc:
+            self.status.set(str(exc))
+            return False
         self.devices.remove(dev_id)
         self.waypoints.pop(dev_id, None)
-        self.status.set(f"Đã xóa thiết bị {dev_id}.")
+        req_id = self._send(OP_DEV_DELETE, body, dev_id)
+        self.status.set(f"Đã gửi yêu cầu xóa thiết bị {dev_id} (#{req_id}).")
         return True
+
+    def fetch_devices(self):
+        req_id = self._send(OP_DEV_LIST, b"", "")
+        self.status.set(f"Đang tải danh sách thiết bị (#{req_id})…")
+        return req_id
+
+    def fetch_device_info(self):
+        dev_id = self.device_id.get().strip()
+        try:
+            body = encode_device_id(dev_id)
+        except ValueError as exc:
+            self.status.set(str(exc))
+            return None
+        req_id = self._send(OP_DEV_GET, body, dev_id)
+        self.status.set(f"Đang lấy thông tin thiết bị {dev_id} (#{req_id})…")
+        return req_id
 
     def send_power(self, power_on: bool):
         dev_id = self.device_id.get().strip()
@@ -155,7 +261,7 @@ class DashboardWindow(ttk.Frame):
         except ValueError as exc:
             self.status.set(str(exc))
             return None
-        req_id = self.client.request(OP_DEV_POWER, body)
+        req_id = self._send(OP_DEV_POWER, body, dev_id)
         action = "BẬT" if power_on else "TẮT"
         self.status.set(f"Đã gửi lệnh {action} tới {dev_id} (yêu cầu #{req_id}).")
         return req_id
@@ -169,7 +275,7 @@ class DashboardWindow(ttk.Frame):
         except ValueError as exc:
             self.status.set(f"Thông số điều khiển không hợp lệ: {exc}")
             return None
-        req_id = self.client.request(OP_DEV_CONTROL, body)
+        req_id = self._send(OP_DEV_CONTROL, body, dev_id)
         self.status.set(
             f"Đã gửi thiết lập {speed:.1f} m/s, {altitude:.1f} m tới {dev_id} (yêu cầu #{req_id})."
         )
@@ -189,11 +295,13 @@ class DashboardWindow(ttk.Frame):
             self.status.set(f"Chặng bay không hợp lệ: {exc}")
             return None
         route = self.waypoints.setdefault(dev_id, [])
+        exists = any(item.position == wp.position for item in route)
         route = [item for item in route if item.position != wp.position]
         route.append(wp)
         route.sort(key=lambda item: item.position)
         self.waypoints[dev_id] = route
-        req_id = self.client.request(OP_WP_ADD, body)
+        opcode = OP_WP_UPDATE if exists else OP_WP_ADD
+        req_id = self._send(opcode, body, dev_id)
         self.status.set(f"Đã lưu chặng #{wp.position} cho {dev_id} (yêu cầu #{req_id}).")
         return req_id
 
@@ -207,9 +315,65 @@ class DashboardWindow(ttk.Frame):
             return None
         route = self.waypoints.get(dev_id, [])
         self.waypoints[dev_id] = [item for item in route if item.position != pos]
-        req_id = self.client.request(OP_WP_DELETE, body)
+        req_id = self._send(OP_WP_DELETE, body, dev_id)
         self.status.set(f"Đã gửi yêu cầu xóa chặng #{pos} của {dev_id} (yêu cầu #{req_id}).")
         return req_id
+
+    def fetch_waypoints(self):
+        dev_id = self.device_id.get().strip()
+        try:
+            body = encode_device_id(dev_id)
+        except ValueError as exc:
+            self.status.set(str(exc))
+            return None
+        req_id = self._send(OP_WP_LIST, body, dev_id)
+        self.status.set(f"Đang tải lịch bay của {dev_id} (#{req_id})…")
+        return req_id
+
+    def handle_result(self, result):
+        """Process a Result from TcpClient for dashboard requests or telemetry frames."""
+        if result.error:
+            self.pending_requests.pop(result.request_id, None)
+            self.status.set(result.error)
+            return True
+        if len(result.payload) < 4:
+            return False
+        opcode = result.payload[:4]
+        body = result.payload[4:]
+        if opcode == OP_TELEMETRY:
+            try:
+                self.update_telemetry(decode_telemetry(body))
+            except ValueError as exc:
+                self.status.set(f"Báo cáo không hợp lệ: {exc}")
+            return True
+        if opcode != OP_RESPONSE or result.request_id not in self.pending_requests:
+            return False
+
+        req_op, dev_id = self.pending_requests.pop(result.request_id)
+        try:
+            resp = decode_response_body(body)
+        except ValueError as exc:
+            self.status.set(f"Phản hồi không hợp lệ: {exc}")
+            return True
+
+        if resp.status != ProtoStatus.OK:
+            msg = STATUS_MESSAGES.get(resp.status, "Lỗi không xác định")
+            self.status.set(f"{msg}." if not resp.detail else f"{msg}: {resp.detail}")
+            return True
+
+        if req_op == OP_DEV_LIST:
+            parsed = parse_device_list(resp.detail)
+            self.devices = [item[0] for item in parsed]
+            self.status.set(f"Đã tải {len(parsed)} thiết bị.")
+        elif req_op == OP_WP_LIST:
+            wps = parse_waypoint_list(dev_id, resp.detail)
+            self.waypoints[dev_id] = wps
+            self.status.set(f"Đã tải {len(wps)} chặng bay của {dev_id}.")
+        elif req_op == OP_DEV_GET and resp.detail:
+            self.status.set(f"Thông tin thiết bị: {resp.detail}")
+        else:
+            self.status.set(f"Thành công{': ' + resp.detail if resp.detail else '.'}")
+        return True
 
     def update_telemetry(self, report: TelemetryReport):
         self.telemetry_summary.set(
@@ -233,7 +397,7 @@ def main():
     args = parser.parse_args()
     root = tk.Tk()
     root.title("Flying Survey - Bảng điều khiển thiết bị")
-    root.minsize(600, 360)
+    root.minsize(640, 380)
     root.columnconfigure(0, weight=1)
     root.rowconfigure(0, weight=1)
     DashboardWindow(root, host=args.host, port=args.port)
