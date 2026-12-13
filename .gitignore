@@ -1,4 +1,5 @@
 /bin/
+/build/obj/
 /build/coverage/
 /reports/coverage/
 __pycache__/
