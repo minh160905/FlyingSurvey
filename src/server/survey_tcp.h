@@ -1,0 +1,48 @@
+#ifndef FLYING_SURVEY_SURVEY_TCP_H
+#define FLYING_SURVEY_SURVEY_TCP_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "../common/protocol.h"
+#include "devices.h"
+#include "router.h"
+#include "schedule.h"
+#include "session.h"
+
+struct survey_tcp {
+    struct session_store *sessions;
+    struct device_registry devices;
+    struct schedule_store schedules;
+    struct command_router router;
+    struct report_history history;
+};
+
+struct survey_dispatch_result {
+    enum proto_status status;
+    char detail[512];
+    bool has_forward;
+    int forward_fd;
+    uint32_t forward_id;
+};
+
+/* Initializes device, schedule, router, and report stores bound to sessions. */
+void survey_tcp_init(struct survey_tcp *service, struct session_store *sessions,
+                     int64_t cmd_timeout_ms);
+
+/* Handles DADD, DMOD, DDEL, DLST, DGET, DPWR, DCTL, WGET, WADD, WMOD, WDEL, TELE.
+ * Returns true if opcode is a survey opcode, false otherwise (e.g. auth/PING). */
+bool survey_tcp_is_survey_opcode(const char opcode[PROTO_OPCODE_SIZE]);
+
+/* Dispatches a decoded survey message from fd at timestamp now_ms. */
+struct survey_dispatch_result survey_tcp_dispatch(struct survey_tcp *service,
+                                                  int fd, int64_t now_ms,
+                                                  const struct proto_header *header,
+                                                  const uint8_t *body,
+                                                  size_t body_len);
+
+/* Cleans up device online state & pending commands when a socket disconnects. */
+size_t survey_tcp_on_disconnect(struct survey_tcp *service, int fd,
+                                struct pending_command *failed_cmds,
+                                size_t max_failed);
+
+#endif
