@@ -56,8 +56,14 @@ class DashboardTests(unittest.TestCase):
         self.win.device_name.set("Drone Survey 2")
         self.assertTrue(self.win.add_device())
         self.assertEqual(self.client.sent[-1][1], OP_DEV_ADD)
+        self.assertNotIn("SIM-02", self.win.devices)
+        self.win.handle_result(Result(self.client.sent[-1][0], OP_RESPONSE + encode_response_body(ProtoStatus.OK)))
+        self.assertEqual(self.client.sent[-1][1], OP_DEV_LIST)
+        self.win.handle_result(Result(
+            self.client.sent[-1][0],
+            OP_RESPONSE + encode_response_body(ProtoStatus.OK, "SIM-02:Drone Survey 2:OFFLINE"),
+        ))
         self.assertIn("SIM-02", self.win.devices)
-        self.assertFalse(self.win.add_device())
 
         self.win.device_name.set("Drone Survey 2B")
         self.assertIsNotNone(self.win.update_device())
@@ -81,6 +87,10 @@ class DashboardTests(unittest.TestCase):
 
         self.assertTrue(self.win.remove_device())
         self.assertEqual(self.client.sent[-1][1], OP_DEV_DELETE)
+        self.assertIn("SIM-02", self.win.devices)
+        self.win.handle_result(Result(self.client.sent[-1][0], OP_RESPONSE + encode_response_body(ProtoStatus.OK)))
+        self.assertEqual(self.client.sent[-1][1], OP_DEV_LIST)
+        self.win.handle_result(Result(self.client.sent[-1][0], OP_RESPONSE + encode_response_body(ProtoStatus.OK)))
         self.assertNotIn("SIM-02", self.win.devices)
 
     def test_fetch_and_handle_server_results(self):

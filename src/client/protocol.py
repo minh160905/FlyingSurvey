@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 import math
 import struct
+from urllib.parse import unquote
 
 
 OP_PING = b"PING"
@@ -131,14 +132,14 @@ def encode_device_id(device_id: str) -> bytes:
 
 
 def parse_device_list(detail: str) -> list[tuple[str, str, str]]:
-    """Parse 'id:name:STATE;...' detail returned by DLST."""
+    """Parse DLST entries, whose names escape the field and row delimiters."""
     if not detail.strip():
         return []
     result = []
     for item in detail.split(";"):
         parts = item.split(":", 2)
         if len(parts) == 3:
-            result.append((parts[0], parts[1], parts[2]))
+            result.append((parts[0], unquote(parts[1]), parts[2]))
     return result
 
 

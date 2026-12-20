@@ -238,13 +238,11 @@ class LoginWindow(ttk.Frame):
             response = None if result.error else self.account_response(result.payload)
         except ValueError:
             response = None
-        if response is None:
-            self.dashboard.status.set(result.error or "Phản hồi không hợp lệ.")
-        elif response.status == ProtoStatus.UNAUTHORIZED:
+        if response is not None and response.status == ProtoStatus.UNAUTHORIZED:
             self.show_login()
             self.status.set("Phiên đã kết thúc. Vui lòng đăng nhập lại.")
-        elif response.status != ProtoStatus.OK:
-            self.dashboard.status.set(response.detail or "Máy chủ chưa thể thực hiện yêu cầu.")
+        elif not self.dashboard.handle_result(result):
+            self.dashboard.status.set("Phản hồi không hợp lệ.")
 
     def logout(self):
         self.send_account_request(OP_LOGOUT)

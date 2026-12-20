@@ -14,8 +14,9 @@
 #include <unistd.h>
 #include "../common/frame.h"
 #include "account_tcp.h"
+#include "survey_tcp.h"
 
-enum { READ_BATCH = 4096, STATUS_SIZE = PROTO_HEADER_SIZE + 4 };
+enum { READ_BATCH = 4096, RESPONSE_PREFIX_SIZE = PROTO_HEADER_SIZE + 4 };
 
 static volatile sig_atomic_t stop_requested;
 
@@ -27,9 +28,8 @@ static void request_stop(int signum)
 
 struct peer {
     struct frame_reader reader;
-    /* A status reply is at most four bytes larger than a tagged request.
-     * Leave room for a reply to a frame begun in the previous read. */
-    uint8_t outgoing[2 * READ_BATCH + FRAME_HEADER_SIZE + STATUS_SIZE];
+    uint8_t *outgoing;
+    size_t capacity;
     size_t sent;
     size_t queued;
     bool queue_full;
@@ -37,9 +37,27 @@ struct peer {
 
 struct received_context {
     struct account_tcp *accounts;
+    struct survey_tcp *survey;
     struct peer *peer;
     int fd;
 };
+
+static bool queue_reply(struct peer *peer, const uint8_t *reply, size_t length)
+{
+    if (length == 0 || length > FRAME_MAX_PAYLOAD) return false;
+    size_t required = peer->queued + FRAME_HEADER_SIZE + length;
+    if (required > peer->capacity) {
+        size_t capacity = peer->capacity ? 2 * peer->capacity : READ_BATCH;
+        if (capacity < required) capacity = required;
+        uint8_t *buffer = realloc(peer->outgoing, capacity);
+        if (!buffer) return false;
+        peer->outgoing = buffer;
+        peer->capacity = capacity;
+    }
+    peer->queued += frame_encode(peer->outgoing + peer->queued,
+                                 peer->capacity - peer->queued, reply, length);
+    return true;
+}
 
 static void received_frame(const uint8_t *payload, size_t length, void *context)
 {
@@ -47,7 +65,8 @@ static void received_frame(const uint8_t *payload, size_t length, void *context)
     struct peer *peer = received->peer;
     if (peer->queue_full) return;
 
-    uint8_t reply[STATUS_SIZE];
+    struct survey_dispatch_result result = {.status = PROTO_ERR_INTERNAL};
+    uint8_t reply[RESPONSE_PREFIX_SIZE + sizeof(result.detail)];
     size_t reply_len;
     if ((length == PROTO_OPCODE_SIZE || length == PROTO_HEADER_SIZE) &&
         memcmp(payload, PROTO_OP_PING, PROTO_OPCODE_SIZE) == 0) {
@@ -60,19 +79,22 @@ static void received_frame(const uint8_t *payload, size_t length, void *context)
         const uint8_t *body;
         size_t body_len;
         if (proto_decode_message(payload, length, &header, &body, &body_len) != 0) return;
-        enum proto_status status = PROTO_ERR_INTERNAL;
         struct timespec now;
         if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
-            status = account_tcp_dispatch(received->accounts, received->fd, now.tv_sec,
-                                          &header, body, body_len);
+            if (survey_tcp_is_device_crud_opcode(header.opcode)) {
+                int64_t now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+                result = survey_tcp_dispatch(received->survey, received->fd, now_ms,
+                                             &header, body, body_len);
+            } else {
+                result.status = account_tcp_dispatch(received->accounts, received->fd, now.tv_sec,
+                                                     &header, body, body_len);
+            }
         }
-        reply_len = proto_encode_response(reply, sizeof(reply), header.request_id, status, NULL);
+        reply_len = proto_encode_response(reply, sizeof(reply), header.request_id,
+                                          result.status, result.detail);
     }
 
-    size_t queued = frame_encode(peer->outgoing + peer->queued,
-                                 sizeof(peer->outgoing) - peer->queued, reply, reply_len);
-    peer->queued += queued;
-    peer->queue_full = queued == 0;
+    peer->queue_full = !queue_reply(peer, reply, reply_len);
 }
 
 static bool retry_io(void)
@@ -80,7 +102,8 @@ static bool retry_io(void)
     return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
 }
 
-static bool service_peer(struct pollfd *socket, struct peer *peer, struct account_tcp *accounts)
+static bool service_peer(struct pollfd *socket, struct peer *peer,
+                         struct account_tcp *accounts, struct survey_tcp *survey)
 {
     if (socket->revents & (POLLERR | POLLNVAL)) return false;
 
@@ -104,7 +127,9 @@ static bool service_peer(struct pollfd *socket, struct peer *peer, struct accoun
         if (peer->reader.used) fprintf(stderr, "server: incomplete frame on fd %d\n", socket->fd);
         return false;
     }
-    struct received_context received = {.accounts = accounts, .peer = peer, .fd = socket->fd};
+    struct received_context received = {
+        .accounts = accounts, .survey = survey, .peer = peer, .fd = socket->fd
+    };
     if (frame_feed(&peer->reader, chunk, (size_t)n, received_frame, &received) < 0) {
         fprintf(stderr, "server: invalid frame length on fd %d\n", socket->fd);
         return false;
@@ -116,6 +141,8 @@ static bool service_peer(struct pollfd *socket, struct peer *peer, struct accoun
 
 static int serve(int listener, struct account_tcp *accounts)
 {
+    struct survey_tcp survey;
+    survey_tcp_init(&survey, &accounts->sessions, 0);
     enum { MAX_CLIENTS = SESSION_MAX_ACTIVE };
     struct pollfd sockets[MAX_CLIENTS + 1];
     struct peer *peers = calloc(MAX_CLIENTS, sizeof(*peers));
@@ -158,15 +185,17 @@ static int serve(int listener, struct account_tcp *accounts)
 
         for (int i = 1; i <= MAX_CLIENTS; ++i) {
             if (!sockets[i].revents) continue;
-            if (service_peer(&sockets[i], &peers[i - 1], accounts)) continue;
+            if (service_peer(&sockets[i], &peers[i - 1], accounts, &survey)) continue;
             session_revoke(&accounts->sessions, sockets[i].fd);
             close(sockets[i].fd);
             sockets[i] = (struct pollfd){.fd = -1, .events = POLLIN};
+            free(peers[i - 1].outgoing);
             peers[i - 1] = (struct peer){0};
         }
     }
     for (int i = 1; i <= MAX_CLIENTS; ++i) {
         if (sockets[i].fd >= 0) close(sockets[i].fd);
+        free(peers[i - 1].outgoing);
     }
     free(peers);
     return stop_requested ? EXIT_SUCCESS : EXIT_FAILURE;

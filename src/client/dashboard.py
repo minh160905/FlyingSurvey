@@ -97,7 +97,7 @@ class DashboardWindow(ttk.Frame):
         self.status = tk.StringVar(master=master, value="Sẵn sàng điều khiển thiết bị.")
         self.telemetry_summary = tk.StringVar(master=master, value="Chưa có dữ liệu báo cáo.")
 
-        self.devices: list[str] = ["SIM-01"]
+        self.devices: list[str] = []
         self.waypoints: dict[str, list[Waypoint]] = {"SIM-01": []}
         self.pending_requests: dict[int, tuple[bytes, str]] = {}
 
@@ -114,7 +114,8 @@ class DashboardWindow(ttk.Frame):
         frame.columnconfigure(1, weight=1)
 
         ttk.Label(frame, text="Mã thiết bị").grid(row=0, column=0, sticky="w")
-        ttk.Entry(frame, textvariable=self.device_id).grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        self.device_picker = ttk.Combobox(frame, textvariable=self.device_id)
+        self.device_picker.grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
         ttk.Label(frame, text="Tên thiết bị").grid(row=1, column=0, sticky="w", pady=(6, 0))
         ttk.Entry(frame, textvariable=self.device_name).grid(
@@ -196,16 +197,11 @@ class DashboardWindow(ttk.Frame):
         if not dev_id:
             self.status.set("Vui lòng nhập mã thiết bị.")
             return False
-        if dev_id in self.devices:
-            self.status.set(f"Thiết bị {dev_id} đã tồn tại.")
-            return False
         try:
             body = encode_device_fields(dev_id, name)
         except ValueError as exc:
             self.status.set(str(exc))
             return False
-        self.devices.append(dev_id)
-        self.waypoints.setdefault(dev_id, [])
         req_id = self._send(OP_DEV_ADD, body, dev_id)
         self.status.set(f"Đã gửi yêu cầu thêm thiết bị {dev_id} (#{req_id}).")
         return True
@@ -224,16 +220,11 @@ class DashboardWindow(ttk.Frame):
 
     def remove_device(self):
         dev_id = self.device_id.get().strip()
-        if dev_id not in self.devices:
-            self.status.set(f"Không tìm thấy thiết bị {dev_id}.")
-            return False
         try:
             body = encode_device_id(dev_id)
         except ValueError as exc:
             self.status.set(str(exc))
             return False
-        self.devices.remove(dev_id)
-        self.waypoints.pop(dev_id, None)
         req_id = self._send(OP_DEV_DELETE, body, dev_id)
         self.status.set(f"Đã gửi yêu cầu xóa thiết bị {dev_id} (#{req_id}).")
         return True
@@ -364,7 +355,12 @@ class DashboardWindow(ttk.Frame):
         if req_op == OP_DEV_LIST:
             parsed = parse_device_list(resp.detail)
             self.devices = [item[0] for item in parsed]
+            self.device_picker.configure(values=self.devices)
             self.status.set(f"Đã tải {len(parsed)} thiết bị.")
+        elif req_op in (OP_DEV_ADD, OP_DEV_UPDATE, OP_DEV_DELETE):
+            if req_op == OP_DEV_DELETE:
+                self.waypoints.pop(dev_id, None)
+            self.fetch_devices()
         elif req_op == OP_WP_LIST:
             wps = parse_waypoint_list(dev_id, resp.detail)
             self.waypoints[dev_id] = wps

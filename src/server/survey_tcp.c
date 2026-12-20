@@ -76,15 +76,24 @@ void survey_tcp_init(struct survey_tcp *service, struct session_store *sessions,
     report_history_init(&service->history);
 }
 
+bool survey_tcp_is_device_crud_opcode(const char opcode[PROTO_OPCODE_SIZE])
+{
+    return memcmp(opcode, PROTO_OP_DEV_ADD, PROTO_OPCODE_SIZE) == 0 ||
+           memcmp(opcode, PROTO_OP_DEV_UPDATE, PROTO_OPCODE_SIZE) == 0 ||
+           memcmp(opcode, PROTO_OP_DEV_DELETE, PROTO_OPCODE_SIZE) == 0 ||
+           memcmp(opcode, PROTO_OP_DEV_LIST, PROTO_OPCODE_SIZE) == 0 ||
+           memcmp(opcode, PROTO_OP_DEV_GET, PROTO_OPCODE_SIZE) == 0;
+}
+
 bool survey_tcp_is_survey_opcode(const char opcode[PROTO_OPCODE_SIZE])
 {
     if (!opcode) return false;
     static const char *const ops[] = {
-        PROTO_OP_DEV_ADD, PROTO_OP_DEV_UPDATE, PROTO_OP_DEV_DELETE,
-        PROTO_OP_DEV_LIST, PROTO_OP_DEV_GET, PROTO_OP_DEV_POWER,
+        PROTO_OP_DEV_POWER,
         PROTO_OP_DEV_CONTROL, PROTO_OP_WP_LIST, PROTO_OP_WP_ADD,
         PROTO_OP_WP_UPDATE, PROTO_OP_WP_DELETE, PROTO_OP_TELEMETRY
     };
+    if (survey_tcp_is_device_crud_opcode(opcode)) return true;
     for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
         if (memcmp(opcode, ops[i], PROTO_OPCODE_SIZE) == 0) return true;
     }
@@ -121,9 +130,20 @@ static void format_device_list(const struct device_record *list, size_t count,
     size_t pos = 0;
     out[0] = '\0';
     for (size_t i = 0; i < count && pos + 1 < cap; ++i) {
+        char name[3 * DEVICE_NAME_MAX];
+        char *escaped = name;
+        for (const char *ch = list[i].name; *ch; ++ch) {
+            switch (*ch) {
+            case '%': memcpy(escaped, "%25", 3); escaped += 3; break;
+            case ':': memcpy(escaped, "%3A", 3); escaped += 3; break;
+            case ';': memcpy(escaped, "%3B", 3); escaped += 3; break;
+            default: *escaped++ = *ch; break;
+            }
+        }
+        *escaped = '\0';
         int written = snprintf(out + pos, cap - pos, "%s%s:%s:%s",
                                i > 0 ? ";" : "",
-                               list[i].id, list[i].name,
+                               list[i].id, name,
                                list[i].online ? "ONLINE" : "OFFLINE");
         if (written < 0 || (size_t)written >= cap - pos) break;
         pos += (size_t)written;
