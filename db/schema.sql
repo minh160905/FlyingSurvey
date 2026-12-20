@@ -13,6 +13,11 @@ CREATE TABLE IF NOT EXISTS devices (
 );
 CREATE INDEX IF NOT EXISTS devices_by_owner ON devices(owner_id);
 
+CREATE TABLE IF NOT EXISTS device_labels (
+    device_id TEXT PRIMARY KEY NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    name TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS waypoints (
     device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE RESTRICT,
     position INTEGER NOT NULL CHECK (typeof(position) = 'integer' AND position >= 1),
@@ -37,5 +42,6 @@ CREATE TABLE IF NOT EXISTS reports (
     remaining_range_m REAL
 );
 CREATE INDEX IF NOT EXISTS reports_by_device_time ON reports(device_id, measured_at);
+CREATE INDEX IF NOT EXISTS reports_by_device_id ON reports(device_id, id DESC);
 
 COMMIT;

@@ -1,6 +1,7 @@
 """Bảng điều khiển thiết bị bay, lịch bay và báo cáo môi trường cho Flying Survey."""
 
 import argparse
+from datetime import datetime, timezone
 import tkinter as tk
 from tkinter import ttk
 
@@ -14,6 +15,9 @@ if __package__:
         OP_DEV_POWER,
         OP_DEV_UPDATE,
         OP_RESPONSE,
+        OP_REPORT_HISTORY,
+        OP_REPORT_LATEST,
+        OP_REPORT_ROWS,
         OP_TELEMETRY,
         OP_WP_ADD,
         OP_WP_DELETE,
@@ -23,11 +27,13 @@ if __package__:
         TelemetryReport,
         Waypoint,
         decode_response_body,
+        decode_report_rows,
         decode_telemetry,
         encode_control_command,
         encode_device_fields,
         encode_device_id,
         encode_power_command,
+        encode_report_history,
         encode_waypoint,
         parse_device_list,
         parse_waypoint_list,
@@ -43,6 +49,9 @@ else:
         OP_DEV_POWER,
         OP_DEV_UPDATE,
         OP_RESPONSE,
+        OP_REPORT_HISTORY,
+        OP_REPORT_LATEST,
+        OP_REPORT_ROWS,
         OP_TELEMETRY,
         OP_WP_ADD,
         OP_WP_DELETE,
@@ -52,11 +61,13 @@ else:
         TelemetryReport,
         Waypoint,
         decode_response_body,
+        decode_report_rows,
         decode_telemetry,
         encode_control_command,
         encode_device_fields,
         encode_device_id,
         encode_power_command,
+        encode_report_history,
         encode_waypoint,
         parse_device_list,
         parse_waypoint_list,
@@ -96,6 +107,10 @@ class DashboardWindow(ttk.Frame):
         self.wp_lon_text = tk.StringVar(master=master, value="105.8542")
         self.status = tk.StringVar(master=master, value="Sẵn sàng điều khiển thiết bị.")
         self.telemetry_summary = tk.StringVar(master=master, value="Chưa có dữ liệu báo cáo.")
+        self.history_detail = tk.StringVar(master=master)
+        self.report_cursor = 0
+        self.report_requests: dict[bytes, int] = {}
+        self.history_rows: list[TelemetryReport] = []
 
         self.devices: list[str] = []
         self.waypoints: dict[str, list[Waypoint]] = {"SIM-01": []}
@@ -105,8 +120,8 @@ class DashboardWindow(ttk.Frame):
         self._build_waypoint_panel()
         self._build_telemetry_panel()
 
-        if self._owns_client:
-            self.bind("<Destroy>", self._on_destroy)
+        self.device_trace = self.device_id.trace_add("write", self.clear_reports)
+        self.bind("<Destroy>", self._on_destroy)
 
     def _build_device_panel(self):
         frame = ttk.LabelFrame(self, text="Thiết bị & Điều khiển", padding=10)
@@ -181,10 +196,93 @@ class DashboardWindow(ttk.Frame):
     def _build_telemetry_panel(self):
         frame = ttk.LabelFrame(self, text="Báo cáo môi trường & Trạng thái", padding=10)
         frame.grid(row=1, column=0, columnspan=2, sticky="ew")
-        ttk.Label(frame, textvariable=self.telemetry_summary, wraplength=540).grid(sticky="w")
-        ttk.Label(frame, textvariable=self.status, foreground="#1d4ed8", wraplength=540).grid(
-            sticky="w", pady=(6, 0)
+        frame.columnconfigure(0, weight=1)
+        controls = ttk.Frame(frame)
+        controls.grid(row=0, column=0, sticky="w")
+        ttk.Button(controls, text="Báo cáo mới nhất",
+                   command=lambda: self.fetch_reports(OP_REPORT_LATEST)).pack(side="left")
+        ttk.Button(controls, text="Lịch sử",
+                   command=lambda: self.fetch_reports(OP_REPORT_HISTORY)).pack(side="left", padx=6)
+        self.older_reports = ttk.Button(
+            controls, text="Trang cũ hơn", state="disabled",
+            command=lambda: self.fetch_reports(OP_REPORT_HISTORY, self.report_cursor),
         )
+        self.older_reports.pack(side="left")
+        ttk.Label(frame, textvariable=self.telemetry_summary, wraplength=540).grid(row=1, column=0, sticky="w")
+        columns = ("time", "temperature", "humidity", "aqi", "state")
+        self.report_table = ttk.Treeview(frame, columns=columns, show="headings", height=4)
+        for column, label, width in zip(
+            columns, ("Thời điểm (UTC)", "Nhiệt độ", "Độ ẩm", "AQI", "Trạng thái"),
+            (165, 80, 80, 55, 100),
+        ):
+            self.report_table.heading(column, text=label)
+            self.report_table.column(column, width=width)
+        self.report_table.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=self.report_table.yview)
+        scrollbar.grid(row=2, column=1, sticky="ns", pady=(6, 0))
+        self.report_table.configure(yscrollcommand=scrollbar.set)
+        self.report_table.bind("<<TreeviewSelect>>", self.show_history_detail)
+        ttk.Label(frame, textvariable=self.history_detail, wraplength=540).grid(row=3, column=0, sticky="w")
+        ttk.Label(frame, textvariable=self.status, foreground="#1d4ed8", wraplength=540).grid(
+            row=4, column=0, sticky="w", pady=(6, 0))
+
+    def clear_reports(self, *_):
+        self.report_requests.clear()
+        self.report_cursor = 0
+        self.older_reports.state(["disabled"])
+        self.telemetry_summary.set("Chưa có dữ liệu báo cáo.")
+        self.show_history([])
+
+    def fetch_reports(self, opcode, cursor=0):
+        dev_id = self.device_id.get().strip()
+        try:
+            body = (encode_device_id(dev_id) if opcode == OP_REPORT_LATEST
+                    else encode_report_history(dev_id, cursor))
+        except ValueError as exc:
+            self.status.set(str(exc))
+            return
+        self.report_requests[opcode] = self._send(opcode, body, dev_id)
+        self.status.set(f"Đang tải báo cáo của {dev_id}…")
+
+    @staticmethod
+    def report_time(report):
+        try:
+            return datetime.fromtimestamp(report.measured_at, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        except (OverflowError, OSError, ValueError):
+            return str(report.measured_at)
+
+    def show_history(self, reports):
+        self.history_rows = reports
+        for row in self.report_table.get_children():
+            self.report_table.delete(row)
+        for index, report in enumerate(reports):
+            self.report_table.insert("", "end", iid=str(index), values=(
+                self.report_time(report), f"{report.temperature_c:.1f} °C",
+                f"{report.humidity_pct:.0f}%", report.air_quality_index, report.operating_state,
+            ))
+        self.history_detail.set("")
+        if reports:
+            self.report_table.selection_set("0")
+            self.show_history_detail()
+
+    def show_history_detail(self, _event=None):
+        selection = self.report_table.selection()
+        self.history_detail.set(self.format_report(self.history_rows[int(selection[0])]) if selection else "")
+
+    def handle_report_rows(self, opcode, dev_id, body):
+        cursor, reports = decode_report_rows(body)
+        if any(report.device_id != dev_id for report in reports):
+            raise ValueError("Báo cáo không khớp với thiết bị được chọn.")
+        if opcode == OP_REPORT_LATEST:
+            if reports:
+                self.update_telemetry(reports[0])
+            else:
+                self.telemetry_summary.set("Thiết bị chưa có báo cáo.")
+        else:
+            self.show_history(reports)
+            self.report_cursor = cursor
+            self.older_reports.state(["!disabled" if cursor else "disabled"])
+        self.status.set(f"Đã tải {len(reports)} báo cáo." if reports else "Thiết bị chưa có báo cáo.")
 
     def _send(self, opcode: bytes, body: bytes, dev_id: str) -> int:
         req_id = self.client.request(opcode, body)
@@ -337,10 +435,21 @@ class DashboardWindow(ttk.Frame):
             except ValueError as exc:
                 self.status.set(f"Báo cáo không hợp lệ: {exc}")
             return True
-        if opcode != OP_RESPONSE or result.request_id not in self.pending_requests:
+        if opcode not in (OP_RESPONSE, OP_REPORT_ROWS) or result.request_id not in self.pending_requests:
             return False
 
         req_op, dev_id = self.pending_requests.pop(result.request_id)
+        if req_op in (OP_REPORT_LATEST, OP_REPORT_HISTORY):
+            if self.report_requests.get(req_op) != result.request_id:
+                return True
+            if opcode == OP_REPORT_ROWS:
+                try:
+                    self.handle_report_rows(req_op, dev_id, body)
+                except ValueError as exc:
+                    self.status.set(str(exc))
+                return True
+        if opcode != OP_RESPONSE:
+            return False
         try:
             resp = decode_response_body(body)
         except ValueError as exc:
@@ -360,6 +469,8 @@ class DashboardWindow(ttk.Frame):
         elif req_op in (OP_DEV_ADD, OP_DEV_UPDATE, OP_DEV_DELETE):
             if req_op == OP_DEV_DELETE:
                 self.waypoints.pop(dev_id, None)
+                if dev_id == self.device_id.get().strip():
+                    self.clear_reports()
             self.fetch_devices()
         elif req_op == OP_WP_LIST:
             wps = parse_waypoint_list(dev_id, resp.detail)
@@ -372,7 +483,11 @@ class DashboardWindow(ttk.Frame):
         return True
 
     def update_telemetry(self, report: TelemetryReport):
-        self.telemetry_summary.set(
+        self.telemetry_summary.set(self.format_report(report))
+
+    def format_report(self, report: TelemetryReport):
+        return (
+            f"{self.report_time(report)} UTC · "
             f"[{report.device_id} · {report.operating_state}] "
             f"GPS ({report.latitude:.4f}, {report.longitude:.4f}) | "
             f"Cao {report.altitude_m:.1f}m · Tốc độ {report.speed_m_s:.1f}m/s | "
@@ -383,7 +498,9 @@ class DashboardWindow(ttk.Frame):
 
     def _on_destroy(self, event):
         if event.widget is self:
-            self.client.close()
+            self.device_id.trace_remove("write", self.device_trace)
+            if self._owns_client:
+                self.client.close()
 
 
 def main():

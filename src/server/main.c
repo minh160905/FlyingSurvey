@@ -189,8 +189,13 @@ static void received_frame(const uint8_t *payload, size_t length, void *context)
                                                      &header, body, body_len);
             }
         }
-        reply_len = proto_encode_response(reply, sizeof(reply), header.request_id,
-                                          result.status, result.detail);
+        if (result.status == PROTO_OK && result.report_rows_len) {
+            reply_len = proto_encode_message(reply, sizeof(reply), PROTO_OP_REPORT_ROWS,
+                                             header.request_id, result.report_rows, result.report_rows_len);
+        } else {
+            reply_len = proto_encode_response(reply, sizeof(reply), header.request_id,
+                                              result.status, result.detail);
+        }
     }
 
     if (!peer->queue_full) peer->queue_full = !queue_reply(peer, reply, reply_len);
@@ -244,6 +249,15 @@ static int serve(int listener, struct account_tcp *accounts)
 {
     struct server server = {.accounts = accounts};
     survey_tcp_init(&server.survey, &accounts->sessions, DEVICE_COMMAND_TIMEOUT_MS);
+    server.survey.db = accounts->db;
+    if (!survey_db_load_devices(accounts->db, &server.survey.devices)) {
+        fprintf(stderr, "server: cannot load devices from database\n");
+        return EXIT_FAILURE;
+    }
+    if (!survey_db_load_waypoints(accounts->db, &server.survey.schedules)) {
+        fprintf(stderr, "server: cannot load flight schedules from database\n");
+        return EXIT_FAILURE;
+    }
     struct pollfd *sockets = server.sockets;
     struct peer *peers = calloc(MAX_CLIENTS, sizeof(*peers));
     if (!peers) {

@@ -25,6 +25,9 @@ OP_WP_ADD = b"WADD"
 OP_WP_UPDATE = b"WMOD"
 OP_WP_DELETE = b"WDEL"
 OP_TELEMETRY = b"TELE"
+OP_REPORT_LATEST = b"RLAT"
+OP_REPORT_HISTORY = b"RHIS"
+OP_REPORT_ROWS = b"RROW"
 OP_RESPONSE = b"RESP"
 
 _RESP_HDR = struct.Struct("!HH")
@@ -252,3 +255,19 @@ def decode_telemetry(body: bytes) -> TelemetryReport:
         battery_pct=battery_pct,
         remaining_range_m=remaining_range_m,
     )
+
+
+def encode_report_history(device_id: str, cursor: int = 0) -> bytes:
+    return encode_device_id(device_id) + struct.pack("!Q", cursor)
+
+
+def decode_report_rows(body: bytes) -> tuple[int, list[TelemetryReport]]:
+    cursor_size = 8
+    record_size = _TELEMETRY_STRUCT.size
+    if len(body) < cursor_size or (len(body) - cursor_size) % record_size:
+        raise ValueError("Kích thước trang báo cáo không hợp lệ.")
+    cursor = struct.unpack_from("!Q", body)[0]
+    return cursor, [
+        decode_telemetry(body[offset:offset + record_size])
+        for offset in range(cursor_size, len(body), record_size)
+    ]

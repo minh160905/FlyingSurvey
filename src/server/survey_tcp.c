@@ -119,7 +119,8 @@ bool survey_tcp_is_survey_opcode(const char opcode[PROTO_OPCODE_SIZE])
     static const char *const ops[] = {
         PROTO_OP_DEV_POWER,
         PROTO_OP_DEV_CONTROL, PROTO_OP_WP_LIST, PROTO_OP_WP_ADD,
-        PROTO_OP_WP_UPDATE, PROTO_OP_WP_DELETE, PROTO_OP_TELEMETRY
+        PROTO_OP_WP_UPDATE, PROTO_OP_WP_DELETE, PROTO_OP_TELEMETRY,
+        PROTO_OP_REPORT_LATEST, PROTO_OP_REPORT_HISTORY
     };
     if (survey_tcp_is_device_crud_opcode(opcode)) return true;
     for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
@@ -141,6 +142,11 @@ static struct survey_dispatch_result handle_telemetry(struct survey_tcp *service
     enum device_result attach = device_attach_fd(&service->devices, report.device_id, fd);
     if (attach != DEVICE_OK) {
         res.status = map_device_result(attach);
+        return res;
+    }
+    if (service->db && !survey_db_store_report(service->db, &report)) {
+        if (newly_connected) device_detach_fd(&service->devices, fd, NULL, 0);
+        res.status = PROTO_ERR_INTERNAL;
         return res;
     }
     enum device_result rec = device_record_telemetry(&service->devices, &report);
@@ -224,16 +230,51 @@ struct survey_dispatch_result survey_tcp_dispatch(struct survey_tcp *service,
     const char *second = NULL;
     char dev_id[PROTO_DEVICE_ID_MAX];
 
+    bool latest = memcmp(op, PROTO_OP_REPORT_LATEST, PROTO_OPCODE_SIZE) == 0;
+    if (latest || memcmp(op, PROTO_OP_REPORT_HISTORY, PROTO_OPCODE_SIZE) == 0) {
+        if (body_len != PROTO_DEVICE_ID_MAX + (latest ? 0u : PROTO_REPORT_CURSOR_SIZE) ||
+            !read_fixed_id(body, body_len, dev_id)) return res;
+        struct device_record record;
+        enum device_result dr = device_get(&service->devices, session->account_id, dev_id, &record);
+        res.status = map_device_result(dr);
+        if (dr != DEVICE_OK) return res;
+        uint64_t cursor = 0;
+        for (size_t i = PROTO_DEVICE_ID_MAX; i < body_len; ++i) {
+            cursor = (cursor << 8) | body[i];
+        }
+        if (cursor > INT64_MAX) {
+            res.status = PROTO_ERR_INVALID;
+            return res;
+        }
+        if (!service->db || !survey_db_read_reports(service->db, dev_id, session->account_id,
+                                                   (int64_t)cursor, latest ? 1 : PROTO_REPORT_PAGE_SIZE,
+                                                   res.report_rows, &res.report_rows_len)) {
+            res.status = PROTO_ERR_INTERNAL;
+        }
+        return res;
+    }
+
     if (memcmp(op, PROTO_OP_DEV_ADD, PROTO_OPCODE_SIZE) == 0) {
         if (!read_two_strings(body, body_len, &first, &second)) return res;
         res.status = map_device_result(device_add(&service->devices, session->account_id,
                                                   first, second));
+        if (res.status == PROTO_OK && service->db &&
+            !survey_db_add_device(service->db, session->account_id, first, second)) {
+            device_delete(&service->devices, session->account_id, first);
+            res.status = PROTO_ERR_INTERNAL;
+        }
         return res;
     }
     if (memcmp(op, PROTO_OP_DEV_UPDATE, PROTO_OPCODE_SIZE) == 0) {
         if (!read_two_strings(body, body_len, &first, &second)) return res;
-        res.status = map_device_result(device_update(&service->devices, session->account_id,
-                                                     first, second));
+        struct device_record previous;
+        enum device_result dr = device_get(&service->devices, session->account_id, first, &previous);
+        if (dr == DEVICE_OK) dr = device_update(&service->devices, session->account_id, first, second);
+        res.status = map_device_result(dr);
+        if (dr == DEVICE_OK && service->db && !survey_db_rename_device(service->db, first, second)) {
+            device_update(&service->devices, session->account_id, first, previous.name);
+            res.status = PROTO_ERR_INTERNAL;
+        }
         return res;
     }
     if (memcmp(op, PROTO_OP_DEV_DELETE, PROTO_OPCODE_SIZE) == 0) {
@@ -241,6 +282,10 @@ struct survey_dispatch_result survey_tcp_dispatch(struct survey_tcp *service,
         struct device_record record;
         enum device_result dr = device_get(&service->devices, session->account_id, dev_id, &record);
         if (dr == DEVICE_OK) {
+            if (service->db && !survey_db_delete_device(service->db, dev_id)) {
+                res.status = PROTO_ERR_INTERNAL;
+                return res;
+            }
             dr = device_delete(&service->devices, session->account_id, dev_id);
             if (dr == DEVICE_OK) {
                 schedule_clear_device(&service->schedules, dev_id);
@@ -346,16 +391,28 @@ struct survey_dispatch_result survey_tcp_dispatch(struct survey_tcp *service,
         uint32_t pos = read_u32(body + PROTO_DEVICE_ID_MAX);
         double lat = read_f32(body + PROTO_DEVICE_ID_MAX + 4);
         double lon = read_f32(body + PROTO_DEVICE_ID_MAX + 8);
+        struct schedule_store updated = service->schedules;
         enum schedule_result sr;
         if (memcmp(op, PROTO_OP_WP_ADD, PROTO_OPCODE_SIZE) == 0) {
-            sr = schedule_add_waypoint(&service->schedules, dev_id, pos, lat, lon);
+            sr = schedule_add_waypoint(&updated, dev_id, pos, lat, lon);
         } else if (memcmp(op, PROTO_OP_WP_UPDATE, PROTO_OPCODE_SIZE) == 0) {
-            sr = schedule_update_waypoint(&service->schedules, dev_id, pos, lat, lon);
+            sr = schedule_update_waypoint(&updated, dev_id, pos, lat, lon);
         } else {
-            sr = schedule_delete_waypoint(&service->schedules, dev_id, pos);
+            sr = schedule_delete_waypoint(&updated, dev_id, pos);
         }
         res.status = map_schedule_result(sr);
-        res.sync_route = sr == SCHEDULE_OK && rec.online;
+        if (sr != SCHEDULE_OK) return res;
+
+        if (service->db) {
+            struct schedule_waypoint route[SCHEDULE_MAX_WAYPOINTS];
+            size_t count = schedule_list_waypoints(&updated, dev_id, route, SCHEDULE_MAX_WAYPOINTS);
+            if (!survey_db_replace_waypoints(service->db, dev_id, route, count)) {
+                res.status = PROTO_ERR_INTERNAL;
+                return res;
+            }
+        }
+        service->schedules = updated;
+        res.sync_route = rec.online;
         res.forward_fd = rec.fd;
         return res;
     }

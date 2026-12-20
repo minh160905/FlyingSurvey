@@ -8,9 +8,11 @@
 #include "router.h"
 #include "schedule.h"
 #include "session.h"
+#include "survey_db.h"
 
 struct survey_tcp {
     struct session_store *sessions;
+    sqlite3 *db;
     struct device_registry devices;
     struct schedule_store schedules;
     struct command_router router;
@@ -25,6 +27,8 @@ struct survey_dispatch_result {
     bool disconnect_device;
     int forward_fd;
     uint32_t forward_id;
+    size_t report_rows_len;
+    uint8_t report_rows[PROTO_REPORT_CURSOR_SIZE + PROTO_REPORT_PAGE_SIZE * PROTO_TELEMETRY_BODY_SIZE];
 };
 
 bool survey_tcp_is_device_crud_opcode(const char opcode[PROTO_OPCODE_SIZE]);

@@ -9,7 +9,9 @@ enum {
     PROTO_HEADER_SIZE = 8,
     PROTO_DEVICE_ID_MAX = 32,
     PROTO_STATE_MAX = 16,
-    PROTO_TELEMETRY_BODY_SIZE = 96
+    PROTO_TELEMETRY_BODY_SIZE = 96,
+    PROTO_REPORT_PAGE_SIZE = 50,
+    PROTO_REPORT_CURSOR_SIZE = 8
 };
 
 /* Standard 4-byte ASCII opcodes shared between server, client, and simulator. */
@@ -35,6 +37,11 @@ enum {
 /* Complete route snapshot: 32-byte device ID, then big-endian float32 lat/lon pairs. */
 #define PROTO_OP_ROUTE_SET "WSET"
 #define PROTO_OP_TELEMETRY "TELE"
+/* RLAT: device ID. RHIS: device ID + uint64 cursor (zero for first page).
+ * RROW: uint64 next cursor (zero at end) followed by fixed-size telemetry records. */
+#define PROTO_OP_REPORT_LATEST "RLAT"
+#define PROTO_OP_REPORT_HISTORY "RHIS"
+#define PROTO_OP_REPORT_ROWS "RROW"
 #define PROTO_OP_RESPONSE "RESP"
 
 enum proto_status {
