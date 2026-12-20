@@ -70,6 +70,9 @@ class TcpClient:
     def _deliver(self, payload, pending):
         if len(payload) < 8:
             raise ValueError("Phản hồi thiếu mã yêu cầu.")
+        if payload[:4] == b"TELE":
+            self.results.put(Result(None, payload[:4] + payload[8:]))
+            return
         request_id, = UINT32.unpack_from(payload, 4)
         deadline = pending.pop(request_id, None)
         if deadline is None:

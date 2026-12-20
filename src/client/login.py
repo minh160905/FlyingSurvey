@@ -100,7 +100,9 @@ class LoginWindow(ttk.Frame):
             if self.pending_account and result.request_id == self.pending_account[0]:
                 self.finish_account_request(result)
             elif result.request_id is None:
-                if self.pending_ping is None:
+                if result.payload[:4] == b"TELE" and self.dashboard is not None:
+                    self.dashboard.handle_result(result)
+                elif self.pending_ping is None:
                     self.network_status.set(result.error)
             elif result.request_id == self.pending_ping:
                 if result.error:

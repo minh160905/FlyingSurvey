@@ -226,3 +226,26 @@ class WindowTest(LoopbackTest):
         self.reply_to_account(peer, root, window, OP_LOGIN, ProtoStatus.OK, *credentials)
         self.assertIs(window.dashboard.client, window.client)
         self.assertEqual(stale_peer.recv(1), b"")
+
+    def test_unsolicited_telemetry_updates_dashboard(self):
+        from src.client.protocol import OP_TELEMETRY, TelemetryReport, encode_telemetry
+
+        root, window = self.make_window(timeout=2.0)
+        credentials = ("pilot_2", "initial_password")
+        window.username.set(credentials[0])
+        window.password.set(credentials[1])
+        window.submit_button.invoke()
+        peer = self.connect_peer()
+        self.reply_to_account(peer, root, window, OP_LOGIN, ProtoStatus.OK, *credentials)
+        self.assertIsNotNone(window.dashboard)
+
+        report = TelemetryReport(
+            device_id="SIM-01", measured_at=1765500000,
+            latitude=21.0285, longitude=105.8542, altitude_m=75.0,
+            speed_m_s=12.0, temperature_c=28.0, humidity_pct=64.0,
+            air_quality_index=36, operating_state="FLYING",
+            battery_pct=92.0, remaining_range_m=4600.0,
+        )
+        peer.sendall(encode_frame(OP_TELEMETRY + struct.pack("!I", 1) + encode_telemetry(report)))
+        self.wait_for(root, lambda: "SIM-01" in window.dashboard.telemetry_summary.get())
+        self.assertIn("AQI 36", window.dashboard.telemetry_summary.get())
