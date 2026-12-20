@@ -19,8 +19,8 @@ struct sim_agent {
 void sim_agent_init(struct sim_agent *agent, const char *device_id,
                     double report_interval_s);
 
-/* Handles an incoming protocol payload (DPWR, DCTL, WADD, WDEL, PING) from the server.
- * Writes a framed RESP/PONG reply into reply_frame_out; returns encoded frame bytes. */
+/* Applies incoming commands and route snapshots from the server.
+ * Returns the framed reply size, or zero if the message needs no reply. */
 size_t sim_agent_handle_payload(struct sim_agent *agent,
                                 const uint8_t *payload, size_t payload_len,
                                 uint8_t *reply_frame_out, size_t reply_capacity);

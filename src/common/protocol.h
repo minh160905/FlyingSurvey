@@ -32,6 +32,8 @@ enum {
 #define PROTO_OP_WP_ADD "WADD"
 #define PROTO_OP_WP_UPDATE "WMOD"
 #define PROTO_OP_WP_DELETE "WDEL"
+/* Complete route snapshot: 32-byte device ID, then big-endian float32 lat/lon pairs. */
+#define PROTO_OP_ROUTE_SET "WSET"
 #define PROTO_OP_TELEMETRY "TELE"
 #define PROTO_OP_RESPONSE "RESP"
 

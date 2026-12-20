@@ -20,6 +20,9 @@ struct pending_command {
     int device_fd;
     char device_id[PROTO_DEVICE_ID_MAX];
     char opcode[PROTO_OPCODE_SIZE];
+    bool power_on;
+    double speed_m_s;
+    double altitude_m;
     int64_t deadline_ms;
 };
 

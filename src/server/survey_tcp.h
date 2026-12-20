@@ -21,11 +21,16 @@ struct survey_dispatch_result {
     enum proto_status status;
     char detail[DEVICE_MAX_COUNT * (PROTO_DEVICE_ID_MAX + 3 * DEVICE_NAME_MAX + sizeof(":OFFLINE;"))];
     bool has_forward;
+    bool sync_route;
+    bool disconnect_device;
     int forward_fd;
     uint32_t forward_id;
 };
 
 bool survey_tcp_is_device_crud_opcode(const char opcode[PROTO_OPCODE_SIZE]);
+
+size_t survey_tcp_encode_route(const struct survey_tcp *service, int device_fd,
+                               uint8_t *out, size_t capacity);
 
 /* Initializes device, schedule, router, and report stores bound to sessions. */
 void survey_tcp_init(struct survey_tcp *service, struct session_store *sessions,

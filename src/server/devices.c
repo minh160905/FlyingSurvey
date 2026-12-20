@@ -140,6 +140,8 @@ enum device_result device_attach_fd(struct device_registry *reg,
     if (!reg || !valid_device_id(device_id) || fd < 0) return DEVICE_INVALID;
     struct device_record *dev = find_mut(reg, device_id);
     if (!dev) return DEVICE_NOT_FOUND;
+    const struct device_record *bound = device_find_by_fd(reg, fd);
+    if ((bound && bound != dev) || (dev->online && dev->fd != fd)) return DEVICE_FORBIDDEN;
     dev->fd = fd;
     dev->online = true;
     return DEVICE_OK;

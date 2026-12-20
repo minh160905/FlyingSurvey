@@ -17,6 +17,34 @@ static double read_f32(const uint8_t *src)
     return (double)f;
 }
 
+static void write_f32(uint8_t *out, float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    out[0] = (uint8_t)(bits >> 24);
+    out[1] = (uint8_t)(bits >> 16);
+    out[2] = (uint8_t)(bits >> 8);
+    out[3] = (uint8_t)bits;
+}
+
+size_t survey_tcp_encode_route(const struct survey_tcp *service, int device_fd,
+                               uint8_t *out, size_t capacity)
+{
+    const struct device_record *device = device_find_by_fd(&service->devices, device_fd);
+    if (!device) return 0;
+    struct schedule_waypoint route[SCHEDULE_MAX_WAYPOINTS];
+    size_t count = schedule_list_waypoints(&service->schedules, device->id,
+                                           route, SCHEDULE_MAX_WAYPOINTS);
+    uint8_t body[PROTO_DEVICE_ID_MAX + 8 * SCHEDULE_MAX_WAYPOINTS] = {0};
+    memcpy(body, device->id, strlen(device->id));
+    for (size_t i = 0; i < count; ++i) {
+        write_f32(body + PROTO_DEVICE_ID_MAX + 8 * i, (float)route[i].latitude);
+        write_f32(body + PROTO_DEVICE_ID_MAX + 8 * i + 4, (float)route[i].longitude);
+    }
+    return proto_encode_message(out, capacity, PROTO_OP_ROUTE_SET, 0, body,
+                                PROTO_DEVICE_ID_MAX + 8 * count);
+}
+
 static bool read_two_strings(const uint8_t *body, size_t len,
                              const char **first, const char **second)
 {
@@ -109,6 +137,7 @@ static struct survey_dispatch_result handle_telemetry(struct survey_tcp *service
     struct proto_telemetry report;
     if (proto_decode_telemetry(body, body_len, &report) != 0) return res;
 
+    bool newly_connected = device_find_by_fd(&service->devices, fd) == NULL;
     enum device_result attach = device_attach_fd(&service->devices, report.device_id, fd);
     if (attach != DEVICE_OK) {
         res.status = map_device_result(attach);
@@ -121,6 +150,8 @@ static struct survey_dispatch_result handle_telemetry(struct survey_tcp *service
     }
     report_history_append(&service->history, &report);
     res.status = PROTO_OK;
+    res.sync_route = newly_connected;
+    res.forward_fd = fd;
     return res;
 }
 
@@ -175,6 +206,10 @@ struct survey_dispatch_result survey_tcp_dispatch(struct survey_tcp *service,
 
     /* Periodic telemetry comes from the flying device connection without user login. */
     if (memcmp(header->opcode, PROTO_OP_TELEMETRY, PROTO_OPCODE_SIZE) == 0) {
+        if (session_lookup(service->sessions, fd, now_ms / 1000)) {
+            res.status = PROTO_ERR_FORBIDDEN;
+            return res;
+        }
         return handle_telemetry(service, fd, body, body_len);
     }
 
@@ -203,8 +238,16 @@ struct survey_dispatch_result survey_tcp_dispatch(struct survey_tcp *service,
     }
     if (memcmp(op, PROTO_OP_DEV_DELETE, PROTO_OPCODE_SIZE) == 0) {
         if (body_len != PROTO_DEVICE_ID_MAX || !read_fixed_id(body, body_len, dev_id)) return res;
-        enum device_result dr = device_delete(&service->devices, session->account_id, dev_id);
-        if (dr == DEVICE_OK) schedule_clear_device(&service->schedules, dev_id);
+        struct device_record record;
+        enum device_result dr = device_get(&service->devices, session->account_id, dev_id, &record);
+        if (dr == DEVICE_OK) {
+            dr = device_delete(&service->devices, session->account_id, dev_id);
+            if (dr == DEVICE_OK) {
+                schedule_clear_device(&service->schedules, dev_id);
+                res.disconnect_device = record.online;
+                res.forward_fd = record.fd;
+            }
+        }
         res.status = map_device_result(dr);
         return res;
     }
@@ -230,41 +273,45 @@ struct survey_dispatch_result survey_tcp_dispatch(struct survey_tcp *service,
         }
         return res;
     }
-    if (memcmp(op, PROTO_OP_DEV_POWER, PROTO_OPCODE_SIZE) == 0) {
-        if (body_len != PROTO_DEVICE_ID_MAX + 1 || !read_fixed_id(body, body_len, dev_id)) return res;
-        bool power_on = body[PROTO_DEVICE_ID_MAX] != 0;
-        enum device_result dr = device_set_power(&service->devices, session->account_id,
-                                                 dev_id, power_on);
-        res.status = map_device_result(dr);
-        if (dr == DEVICE_OK) {
-            struct device_record rec;
-            if (device_get(&service->devices, session->account_id, dev_id, &rec) == DEVICE_OK) {
-                uint32_t fwd = command_router_track(&service->router, fd, header->request_id,
-                                                    rec.fd, dev_id, op, now_ms);
-                res.has_forward = fwd != 0;
-                res.forward_fd = rec.fd;
-                res.forward_id = fwd;
-            }
+    bool power_command = memcmp(op, PROTO_OP_DEV_POWER, PROTO_OPCODE_SIZE) == 0;
+    if (power_command || memcmp(op, PROTO_OP_DEV_CONTROL, PROTO_OPCODE_SIZE) == 0) {
+        if (body_len != PROTO_DEVICE_ID_MAX + (power_command ? 1u : 8u) ||
+            !read_fixed_id(body, body_len, dev_id)) return res;
+        bool power_on = false;
+        double speed = 0, altitude = 0;
+        if (power_command) {
+            if (body[PROTO_DEVICE_ID_MAX] > 1) return res;
+            power_on = body[PROTO_DEVICE_ID_MAX] == 1;
+        } else {
+            speed = read_f32(body + PROTO_DEVICE_ID_MAX);
+            altitude = read_f32(body + PROTO_DEVICE_ID_MAX + 4);
+            if (!(speed >= 0 && speed <= 30 && altitude >= 0 && altitude <= 500)) return res;
         }
-        return res;
-    }
-    if (memcmp(op, PROTO_OP_DEV_CONTROL, PROTO_OPCODE_SIZE) == 0) {
-        if (body_len != PROTO_DEVICE_ID_MAX + 8 || !read_fixed_id(body, body_len, dev_id)) return res;
-        double speed = read_f32(body + PROTO_DEVICE_ID_MAX);
-        double alt = read_f32(body + PROTO_DEVICE_ID_MAX + 4);
-        enum device_result dr = device_set_controls(&service->devices, session->account_id,
-                                                    dev_id, speed, alt);
+        struct device_record rec;
+        enum device_result dr = device_get(&service->devices, session->account_id, dev_id, &rec);
         res.status = map_device_result(dr);
-        if (dr == DEVICE_OK) {
-            struct device_record rec;
-            if (device_get(&service->devices, session->account_id, dev_id, &rec) == DEVICE_OK) {
-                uint32_t fwd = command_router_track(&service->router, fd, header->request_id,
-                                                    rec.fd, dev_id, op, now_ms);
-                res.has_forward = fwd != 0;
-                res.forward_fd = rec.fd;
-                res.forward_id = fwd;
-            }
+        if (dr != DEVICE_OK) return res;
+        if (!rec.online) {
+            res.status = PROTO_ERR_OFFLINE;
+            return res;
         }
+        uint32_t fwd = command_router_track(&service->router, fd, header->request_id,
+                                            rec.fd, dev_id, op, now_ms);
+        if (!fwd) {
+            res.status = PROTO_ERR_INTERNAL;
+            return res;
+        }
+        for (size_t i = 0; i < ROUTER_MAX_PENDING; ++i) {
+            struct pending_command *command = &service->router.items[i];
+            if (!command->active || command->forward_id != fwd) continue;
+            command->power_on = power_on;
+            command->speed_m_s = speed;
+            command->altitude_m = altitude;
+            break;
+        }
+        res.has_forward = true;
+        res.forward_fd = rec.fd;
+        res.forward_id = fwd;
         return res;
     }
 
@@ -308,6 +355,8 @@ struct survey_dispatch_result survey_tcp_dispatch(struct survey_tcp *service,
             sr = schedule_delete_waypoint(&service->schedules, dev_id, pos);
         }
         res.status = map_schedule_result(sr);
+        res.sync_route = sr == SCHEDULE_OK && rec.online;
+        res.forward_fd = rec.fd;
         return res;
     }
 
@@ -320,8 +369,6 @@ size_t survey_tcp_on_disconnect(struct survey_tcp *service, int fd,
 {
     if (!service || fd < 0) return 0;
     command_router_drop_client(&service->router, fd);
-    if (device_detach_fd(&service->devices, fd, NULL, 0)) {
-        return command_router_fail_device(&service->router, fd, failed_cmds, max_failed);
-    }
-    return 0;
+    device_detach_fd(&service->devices, fd, NULL, 0);
+    return command_router_fail_device(&service->router, fd, failed_cmds, max_failed);
 }

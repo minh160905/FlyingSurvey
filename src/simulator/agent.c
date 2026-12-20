@@ -56,6 +56,24 @@ size_t sim_agent_handle_payload(struct sim_agent *agent,
     if (proto_decode_message(payload, payload_len, &hdr, &body, &body_len) != 0) {
         return 0;
     }
+    if (memcmp(hdr.opcode, PROTO_OP_RESPONSE, PROTO_OPCODE_SIZE) == 0 ||
+        memcmp(hdr.opcode, PROTO_OP_PONG, PROTO_OPCODE_SIZE) == 0) return 0;
+
+    if (memcmp(hdr.opcode, PROTO_OP_ROUTE_SET, PROTO_OPCODE_SIZE) == 0) {
+        if (body_len < PROTO_DEVICE_ID_MAX || !matches_device(agent, body)) return 0;
+        size_t coordinates = body_len - PROTO_DEVICE_ID_MAX;
+        size_t count = coordinates / 8;
+        if (coordinates % 8 != 0 || count > SIM_MAX_WAYPOINTS) return 0;
+        struct sim_waypoint route[SIM_MAX_WAYPOINTS];
+        for (size_t i = 0; i < count; ++i) {
+            const uint8_t *point = body + PROTO_DEVICE_ID_MAX + 8 * i;
+            route[i] = (struct sim_waypoint){
+                .latitude = read_f32(point), .longitude = read_f32(point + 4)
+            };
+        }
+        sim_drone_set_route(&agent->drone, route, count);
+        return 0;
+    }
 
     enum proto_status status = PROTO_ERR_INVALID;
     const char *detail = "";

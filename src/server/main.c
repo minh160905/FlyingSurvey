@@ -16,7 +16,14 @@
 #include "account_tcp.h"
 #include "survey_tcp.h"
 
-enum { READ_BATCH = 4096, RESPONSE_PREFIX_SIZE = PROTO_HEADER_SIZE + 4 };
+enum {
+    READ_BATCH = 4096,
+    RESPONSE_PREFIX_SIZE = PROTO_HEADER_SIZE + 4,
+    MAX_CLIENTS = SESSION_MAX_ACTIVE,
+    MAX_OUTGOING = 8 * 1024 * 1024,
+    DEVICE_COMMAND_TIMEOUT_MS = 2500,
+    POLL_INTERVAL_MS = 200
+};
 
 static volatile sig_atomic_t stop_requested;
 
@@ -35,9 +42,15 @@ struct peer {
     bool queue_full;
 };
 
-struct received_context {
+struct server {
     struct account_tcp *accounts;
-    struct survey_tcp *survey;
+    struct survey_tcp survey;
+    struct pollfd sockets[MAX_CLIENTS + 1];
+    struct peer *peers;
+};
+
+struct received_context {
+    struct server *server;
     struct peer *peer;
     int fd;
 };
@@ -46,9 +59,17 @@ static bool queue_reply(struct peer *peer, const uint8_t *reply, size_t length)
 {
     if (length == 0 || length > FRAME_MAX_PAYLOAD) return false;
     size_t required = peer->queued + FRAME_HEADER_SIZE + length;
+    if (peer->sent && required > peer->capacity) {
+        memmove(peer->outgoing, peer->outgoing + peer->sent, peer->queued - peer->sent);
+        peer->queued -= peer->sent;
+        required -= peer->sent;
+        peer->sent = 0;
+    }
+    if (required > MAX_OUTGOING) return false;
     if (required > peer->capacity) {
         size_t capacity = peer->capacity ? 2 * peer->capacity : READ_BATCH;
         if (capacity < required) capacity = required;
+        if (capacity > MAX_OUTGOING) capacity = MAX_OUTGOING;
         uint8_t *buffer = realloc(peer->outgoing, capacity);
         if (!buffer) return false;
         peer->outgoing = buffer;
@@ -59,9 +80,56 @@ static bool queue_reply(struct peer *peer, const uint8_t *reply, size_t length)
     return true;
 }
 
+static bool queue_to_fd(struct server *server, int fd, const uint8_t *payload, size_t length)
+{
+    if (fd < 0) return false;
+    for (int i = 1; i <= MAX_CLIENTS; ++i) {
+        if (server->sockets[i].fd != fd) continue;
+        struct peer *peer = &server->peers[i - 1];
+        if (peer->queue_full) return false;
+        peer->queue_full = !queue_reply(peer, payload, length);
+        server->sockets[i].events = POLLOUT;
+        return !peer->queue_full;
+    }
+    return false;
+}
+
+static void complete_command(struct server *server, const struct pending_command *command,
+                             enum proto_status status, const char *detail)
+{
+    uint8_t reply[RESPONSE_PREFIX_SIZE + 128];
+    size_t length = proto_encode_response(reply, sizeof(reply), command->client_request_id,
+                                          status, detail);
+    queue_to_fd(server, command->client_fd, reply, length);
+}
+
+static void handle_device_ack(struct server *server, int fd, uint32_t forward_id,
+                              const uint8_t *body, size_t body_len)
+{
+    char detail[128];
+    enum proto_status status;
+    if (proto_decode_response(body, body_len, &status, detail, sizeof(detail)) != 0) return;
+    struct pending_command command;
+    if (!command_router_resolve(&server->survey.router, fd, forward_id, &command)) return;
+    if (status == PROTO_OK) {
+        const struct device_record *device = device_find_by_fd(&server->survey.devices, fd);
+        if (!device || strcmp(device->id, command.device_id) != 0) {
+            status = PROTO_ERR_OFFLINE;
+            detail[0] = '\0';
+        } else if (memcmp(command.opcode, PROTO_OP_DEV_POWER, PROTO_OPCODE_SIZE) == 0) {
+            device_set_power(&server->survey.devices, device->owner_id, device->id, command.power_on);
+        } else {
+            device_set_controls(&server->survey.devices, device->owner_id, device->id,
+                                command.speed_m_s, command.altitude_m);
+        }
+    }
+    complete_command(server, &command, status, detail);
+}
+
 static void received_frame(const uint8_t *payload, size_t length, void *context)
 {
     struct received_context *received = context;
+    struct server *server = received->server;
     struct peer *peer = received->peer;
     if (peer->queue_full) return;
 
@@ -79,14 +147,45 @@ static void received_frame(const uint8_t *payload, size_t length, void *context)
         const uint8_t *body;
         size_t body_len;
         if (proto_decode_message(payload, length, &header, &body, &body_len) != 0) return;
+        if (memcmp(header.opcode, PROTO_OP_RESPONSE, PROTO_OPCODE_SIZE) == 0) {
+            handle_device_ack(server, received->fd, header.request_id, body, body_len);
+            return;
+        }
         struct timespec now;
         if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
-            if (survey_tcp_is_device_crud_opcode(header.opcode)) {
+            bool telemetry = memcmp(header.opcode, PROTO_OP_TELEMETRY, PROTO_OPCODE_SIZE) == 0;
+            bool device_peer = device_find_by_fd(&server->survey.devices, received->fd) != NULL;
+            if (device_peer && !telemetry) {
+                result.status = PROTO_ERR_FORBIDDEN;
+            } else if (survey_tcp_is_survey_opcode(header.opcode)) {
                 int64_t now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-                result = survey_tcp_dispatch(received->survey, received->fd, now_ms,
+                result = survey_tcp_dispatch(&server->survey, received->fd, now_ms,
                                              &header, body, body_len);
+                if (result.disconnect_device) {
+                    for (int i = 1; i <= MAX_CLIENTS; ++i) {
+                        if (server->sockets[i].fd == result.forward_fd) {
+                            server->peers[i - 1].queue_full = true;
+                            break;
+                        }
+                    }
+                }
+                if (result.sync_route) {
+                    uint8_t route[PROTO_HEADER_SIZE + PROTO_DEVICE_ID_MAX + 8 * SCHEDULE_MAX_WAYPOINTS];
+                    size_t route_len = survey_tcp_encode_route(&server->survey, result.forward_fd,
+                                                               route, sizeof(route));
+                    queue_to_fd(server, result.forward_fd, route, route_len);
+                }
+                if (result.has_forward) {
+                    uint8_t command[PROTO_HEADER_SIZE + PROTO_DEVICE_ID_MAX + 8];
+                    size_t command_len = proto_encode_message(command, sizeof(command), header.opcode,
+                                                              result.forward_id, body, body_len);
+                    if (queue_to_fd(server, result.forward_fd, command, command_len)) return;
+                    command_router_resolve(&server->survey.router, result.forward_fd,
+                                           result.forward_id, NULL);
+                    result.status = PROTO_ERR_OFFLINE;
+                }
             } else {
-                result.status = account_tcp_dispatch(received->accounts, received->fd, now.tv_sec,
+                result.status = account_tcp_dispatch(server->accounts, received->fd, now.tv_sec,
                                                      &header, body, body_len);
             }
         }
@@ -94,7 +193,7 @@ static void received_frame(const uint8_t *payload, size_t length, void *context)
                                           result.status, result.detail);
     }
 
-    peer->queue_full = !queue_reply(peer, reply, reply_len);
+    if (!peer->queue_full) peer->queue_full = !queue_reply(peer, reply, reply_len);
 }
 
 static bool retry_io(void)
@@ -102,9 +201,11 @@ static bool retry_io(void)
     return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
 }
 
-static bool service_peer(struct pollfd *socket, struct peer *peer,
-                         struct account_tcp *accounts, struct survey_tcp *survey)
+static bool service_peer(struct server *server, int slot)
 {
+    struct pollfd *socket = &server->sockets[slot];
+    struct peer *peer = &server->peers[slot - 1];
+    if (peer->queue_full) return false;
     if (socket->revents & (POLLERR | POLLNVAL)) return false;
 
     if (peer->sent < peer->queued) {
@@ -128,7 +229,7 @@ static bool service_peer(struct pollfd *socket, struct peer *peer,
         return false;
     }
     struct received_context received = {
-        .accounts = accounts, .survey = survey, .peer = peer, .fd = socket->fd
+        .server = server, .peer = peer, .fd = socket->fd
     };
     if (frame_feed(&peer->reader, chunk, (size_t)n, received_frame, &received) < 0) {
         fprintf(stderr, "server: invalid frame length on fd %d\n", socket->fd);
@@ -141,15 +242,15 @@ static bool service_peer(struct pollfd *socket, struct peer *peer,
 
 static int serve(int listener, struct account_tcp *accounts)
 {
-    struct survey_tcp survey;
-    survey_tcp_init(&survey, &accounts->sessions, 0);
-    enum { MAX_CLIENTS = SESSION_MAX_ACTIVE };
-    struct pollfd sockets[MAX_CLIENTS + 1];
+    struct server server = {.accounts = accounts};
+    survey_tcp_init(&server.survey, &accounts->sessions, DEVICE_COMMAND_TIMEOUT_MS);
+    struct pollfd *sockets = server.sockets;
     struct peer *peers = calloc(MAX_CLIENTS, sizeof(*peers));
     if (!peers) {
         perror("server: frame buffers");
         return EXIT_FAILURE;
     }
+    server.peers = peers;
     sockets[0] = (struct pollfd){.fd = listener, .events = POLLIN};
     for (int i = 1; i <= MAX_CLIENTS; ++i) {
         sockets[i] = (struct pollfd){.fd = -1, .events = POLLIN};
@@ -157,7 +258,7 @@ static int serve(int listener, struct account_tcp *accounts)
 
     while (!stop_requested) {
         /* Bound shutdown latency if SIGTERM arrives just before poll(). */
-        if (poll(sockets, MAX_CLIENTS + 1, 500) < 0) {
+        if (poll(sockets, MAX_CLIENTS + 1, POLL_INTERVAL_MS) < 0) {
             if (errno == EINTR) continue;
             perror("server: poll");
             break;
@@ -183,10 +284,25 @@ static int serve(int listener, struct account_tcp *accounts)
             }
         }
 
+        struct pending_command pending[ROUTER_MAX_PENDING];
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+            int64_t now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+            size_t count = command_router_expire(&server.survey.router, now_ms,
+                                                 pending, ROUTER_MAX_PENDING);
+            for (size_t n = 0; n < count; ++n) {
+                complete_command(&server, &pending[n], PROTO_ERR_TIMEOUT, NULL);
+            }
+        }
         for (int i = 1; i <= MAX_CLIENTS; ++i) {
-            if (!sockets[i].revents) continue;
-            if (service_peer(&sockets[i], &peers[i - 1], accounts, &survey)) continue;
+            if (sockets[i].fd < 0 || (!sockets[i].revents && !peers[i - 1].queue_full)) continue;
+            if (service_peer(&server, i)) continue;
             session_revoke(&accounts->sessions, sockets[i].fd);
+            size_t count = survey_tcp_on_disconnect(&server.survey, sockets[i].fd,
+                                                   pending, ROUTER_MAX_PENDING);
+            for (size_t n = 0; n < count; ++n) {
+                complete_command(&server, &pending[n], PROTO_ERR_OFFLINE, NULL);
+            }
             close(sockets[i].fd);
             sockets[i] = (struct pollfd){.fd = -1, .events = POLLIN};
             free(peers[i - 1].outgoing);
