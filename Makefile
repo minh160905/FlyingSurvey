@@ -11,13 +11,13 @@ SERVER := $(wildcard src/server/*.c) $(COMMON)
 SIMULATOR := $(wildcard src/simulator/*.c) $(COMMON)
 APP_SOURCES := $(sort $(SERVER) $(SIMULATOR))
 SERVER_OBJECTS := $(addprefix $(OBJ_DIR)/,$(SERVER:.c=.o))
-UNIT_NAMES := frame protocol account_service account_tcp session devices schedule router telemetry
+UNIT_NAMES := frame protocol account_service account_tcp session devices schedule router survey_tcp telemetry sim_agent
 UNIT_BINS := $(addprefix $(BIN_DIR)/test_,$(UNIT_NAMES))
 SERVER_LIBS := -lsqlite3 -lcrypto
 MATH_LIBS := -lm
 
 .PHONY: all test test-c test-python test-frame test-accounts test-flow smoke \
-        test-auth coverage-build coverage-c coverage-python
+        test-auth test-survey coverage-build coverage-c coverage-python
 all: $(BIN_DIR)/server $(BIN_DIR)/simulator
 
 $(BIN_DIR)/server: $(SERVER_OBJECTS)
@@ -26,7 +26,7 @@ $(BIN_DIR)/server_short_write: $(filter-out $(OBJ_DIR)/src/server/main.o,$(SERVE
 $(BIN_DIR)/server_short_write: $(OBJ_DIR)/tests/server_short_write.o $(OBJ_DIR)/tests/short_write.o
 $(BIN_DIR)/test_flow: $(OBJ_DIR)/tests/test_flow.o
 
-$(BIN_DIR)/server $(BIN_DIR)/server_short_write $(BIN_DIR)/test_account_service $(BIN_DIR)/test_account_tcp: private EXTRA_LIBS := $(SERVER_LIBS)
+$(BIN_DIR)/server $(BIN_DIR)/server_short_write $(BIN_DIR)/test_account_service $(BIN_DIR)/test_account_tcp $(BIN_DIR)/test_survey_tcp: private EXTRA_LIBS := $(SERVER_LIBS)
 $(BIN_DIR)/server $(BIN_DIR)/simulator $(BIN_DIR)/server_short_write $(BIN_DIR)/test_flow $(UNIT_BINS):
 	mkdir -p $(@D)
 	$(CC) $(LDFLAGS) $(COVERAGE_FLAGS) -o $@ $^ $(EXTRA_LIBS) $(MATH_LIBS) $(LDLIBS)
@@ -40,7 +40,9 @@ $(BIN_DIR)/test_session: $(OBJ_DIR)/src/server/session.o
 $(BIN_DIR)/test_devices: $(OBJ_DIR)/src/server/devices.o
 $(BIN_DIR)/test_schedule: $(OBJ_DIR)/src/server/schedule.o
 $(BIN_DIR)/test_router: $(OBJ_DIR)/src/server/router.o
+$(BIN_DIR)/test_survey_tcp: $(addprefix $(OBJ_DIR)/src/server/,survey_tcp.o survey_db.o devices.o schedule.o router.o session.o) $(OBJ_DIR)/src/common/protocol.o
 $(BIN_DIR)/test_telemetry: $(OBJ_DIR)/src/simulator/telemetry.o $(OBJ_DIR)/src/common/protocol.o
+$(BIN_DIR)/test_sim_agent: $(addprefix $(OBJ_DIR)/src/simulator/,agent.o telemetry.o) $(addprefix $(OBJ_DIR)/src/common/,frame.o protocol.o)
 
 $(OBJ_DIR)/%.o: %.c Makefile
 	mkdir -p $(@D)
@@ -77,7 +79,10 @@ smoke: all
 test-auth: all
 	$(PYTHON) -B tests/integration_auth.py ./$(BIN_DIR)/server
 
-test-c: $(UNIT_BINS) test-flow smoke test-auth
+test-survey: all
+	$(PYTHON) -B tests/integration_survey.py ./$(BIN_DIR)/server ./$(BIN_DIR)/simulator
+
+test-c: $(UNIT_BINS) test-flow smoke test-auth test-survey
 	@set -e; for binary in $(UNIT_BINS); do ./$$binary; done
 
 test-python:
