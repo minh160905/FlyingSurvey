@@ -5,8 +5,7 @@ import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
-from integration_auth import connected, server_address
-from smoke_ping import running, wait_for_line
+from integration_auth import connected, running, server_address, wait_for_line
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.client.protocol import (
@@ -77,14 +76,14 @@ def wait_for_online(client, device_id, timeout=10.0):
     raise TimeoutError(f"Device {device_id} did not come ONLINE within {timeout}s")
 
 
-def wait_for_reports(client, device_id, min_count=2, timeout=10.0):
+def wait_for_report(client, device_id, predicate, timeout=12.0):
     deadline = monotonic() + timeout
     while monotonic() < deadline:
-        _, rows = send_expect_rows(client, OP_REPORT_HISTORY, encode_report_history(device_id, 0))
-        if len(rows) >= min_count:
-            return rows
-        sleep(0.3)
-    raise TimeoutError(f"Expected >= {min_count} telemetry reports for {device_id}")
+        _, rows = send_expect_rows(client, OP_REPORT_LATEST, encode_device_id(device_id))
+        if rows and rows[0].device_id == device_id and predicate(rows[0]):
+            return rows[0]
+        sleep(0.2)
+    raise TimeoutError(f"Expected simulator state was not reported for {device_id}")
 
 
 def exercise(server_binary, simulator_binary):
@@ -96,6 +95,7 @@ def exercise(server_binary, simulator_binary):
                 send_expect_resp(owner, ProtoStatus.OK, OP_REGISTER, encode_account_fields("pilot_1", "password_123"))
                 send_expect_resp(owner, ProtoStatus.OK, OP_LOGIN, encode_account_fields("pilot_1", "password_123"))
                 send_expect_resp(stranger, ProtoStatus.OK, OP_REGISTER, encode_account_fields("pilot_2", "password_123"))
+                send_expect_resp(stranger, ProtoStatus.UNAUTHORIZED, OP_REPORT_LATEST, encode_device_id("SIM-01"))
                 send_expect_resp(stranger, ProtoStatus.OK, OP_LOGIN, encode_account_fields("pilot_2", "password_123"))
 
                 # 2. Device CRUD + access control.
@@ -104,14 +104,17 @@ def exercise(server_binary, simulator_binary):
                 send_expect_resp(owner, ProtoStatus.OK, OP_DEV_UPDATE, encode_device_fields("SIM-01", "Hanoi Drone v2"))
                 send_expect_resp(stranger, ProtoStatus.FORBIDDEN, OP_DEV_GET, encode_device_id("SIM-01"))
                 send_expect_resp(stranger, ProtoStatus.FORBIDDEN, OP_DEV_POWER, encode_power_command("SIM-01", True))
+                send_expect_resp(stranger, ProtoStatus.FORBIDDEN, OP_REPORT_HISTORY, encode_report_history("SIM-01"))
+                _, before_flight = send_expect_rows(owner, OP_REPORT_LATEST, encode_device_id("SIM-01"))
+                assert before_flight == []
 
                 listed = send_expect_resp(owner, ProtoStatus.OK, OP_DEV_LIST)
                 devices = parse_device_list(listed.detail)
                 assert any(d[0] == "SIM-01" and d[1] == "Hanoi Drone v2" for d in devices), devices
 
                 # 3. Flight schedule CRUD.
-                send_expect_resp(owner, ProtoStatus.OK, OP_WP_ADD, encode_waypoint(Waypoint("SIM-01", 1, 21.0285, 105.8542)))
                 send_expect_resp(owner, ProtoStatus.OK, OP_WP_ADD, encode_waypoint(Waypoint("SIM-01", 2, 21.0310, 105.8565)))
+                send_expect_resp(owner, ProtoStatus.OK, OP_WP_ADD, encode_waypoint(Waypoint("SIM-01", 1, 21.0285, 105.8542)))
                 send_expect_resp(owner, ProtoStatus.OK, OP_WP_ADD, encode_waypoint(Waypoint("SIM-01", 3, 21.0330, 105.8520)))
                 send_expect_resp(owner, ProtoStatus.OK, OP_WP_UPDATE, encode_waypoint(Waypoint("SIM-01", 2, 21.0315, 105.8570)))
                 send_expect_resp(owner, ProtoStatus.OK, OP_WP_DELETE, encode_waypoint(Waypoint("SIM-01", 3, 0.0, 0.0)))
@@ -123,26 +126,9 @@ def exercise(server_binary, simulator_binary):
                 # Offline power command must fail with OFFLINE.
                 send_expect_resp(owner, ProtoStatus.OFFLINE, OP_DEV_POWER, encode_power_command("SIM-01", True))
 
-                # 4. Launch real simulator, forward remote commands, and verify telemetry.
-                with running(simulator_binary, address[1], "--device-id", "SIM-01") as sim:
-                    wait_for_line(sim, f"Connected to {address[0]}:{address[1]}".encode())
-                    wait_for_online(owner, "SIM-01")
-
-                    send_expect_resp(owner, ProtoStatus.OK, OP_DEV_POWER, encode_power_command("SIM-01", True))
-                    send_expect_resp(owner, ProtoStatus.OK, OP_DEV_CONTROL, encode_control_command("SIM-01", 18.0, 110.0))
-
-                    rows = wait_for_reports(owner, "SIM-01", min_count=2)
-                    assert all(r.device_id == "SIM-01" for r in rows)
-
-                    _, latest = send_expect_rows(owner, OP_REPORT_LATEST, encode_device_id("SIM-01"))
-                    assert len(latest) == 1 and latest[0].device_id == "SIM-01"
-
-                    send_expect_resp(owner, ProtoStatus.OK, OP_DEV_POWER, encode_power_command("SIM-01", False))
-
-                # 5. Delete temporary device.
                 send_expect_resp(owner, ProtoStatus.OK, OP_DEV_DELETE, encode_device_id("SIM-TMP"))
 
-        # 6. Restart server with same SQLite DB and confirm persistence.
+        # Launch the simulator after restart so it can only fly the restored route.
         with server_address(server_binary, db) as address, connected(address) as owner:
             send_expect_resp(owner, ProtoStatus.OK, OP_LOGIN, encode_account_fields("pilot_1", "password_123"))
             listed = send_expect_resp(owner, ProtoStatus.OK, OP_DEV_LIST)
@@ -150,10 +136,26 @@ def exercise(server_binary, simulator_binary):
             assert ids == ["SIM-01"], ids
 
             wp_resp = send_expect_resp(owner, ProtoStatus.OK, OP_WP_LIST, encode_device_id("SIM-01"))
-            assert [w.position for w in parse_waypoint_list("SIM-01", wp_resp.detail)] == [1, 2]
+            restored = parse_waypoint_list("SIM-01", wp_resp.detail)
+            assert restored == wps, restored
 
+            with running(simulator_binary, address[1], "--device-id", "SIM-01") as sim:
+                wait_for_line(sim, f"Connected to {address[0]}:{address[1]}".encode())
+                wait_for_online(owner, "SIM-01")
+                wait_for_report(owner, "SIM-01", lambda report: report.operating_state == "OFF")
+                send_expect_resp(owner, ProtoStatus.OK, OP_DEV_CONTROL, encode_control_command("SIM-01", 18.0, 5.0))
+                send_expect_resp(owner, ProtoStatus.OK, OP_DEV_POWER, encode_power_command("SIM-01", True))
+                wait_for_report(owner, "SIM-01", lambda report: report.operating_state == "FLYING"
+                                and report.speed_m_s == 18.0 and report.altitude_m == 5.0)
+                send_expect_resp(owner, ProtoStatus.OK, OP_DEV_POWER, encode_power_command("SIM-01", False))
+                wait_for_report(owner, "SIM-01", lambda report: report.operating_state == "OFF")
+
+        with server_address(server_binary, db) as address, connected(address) as owner:
+            send_expect_resp(owner, ProtoStatus.OK, OP_LOGIN, encode_account_fields("pilot_1", "password_123"))
             _, persisted_reports = send_expect_rows(owner, OP_REPORT_HISTORY, encode_report_history("SIM-01", 0))
-            assert len(persisted_reports) >= 2, len(persisted_reports)
+            assert all(r.device_id == "SIM-01" for r in persisted_reports)
+            assert any(r.operating_state == "FLYING" for r in persisted_reports)
+            assert persisted_reports[0].operating_state == "OFF"
 
     print("PASS: E2E device CRUD, waypoints, simulator control, telemetry, and SQLite persistence")
 

@@ -74,3 +74,11 @@ class SurveyDatabaseTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute("INSERT INTO reports(device_id) VALUES ('SIM-01')")
+
+    def test_username_is_unique(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("INSERT INTO accounts(username,password_hash) VALUES ('pilot','other-hash')")
+            db.execute("INSERT INTO accounts(username,password_hash) VALUES ('surveyor','test-hash')")
+            self.assertEqual(db.execute("SELECT username FROM accounts ORDER BY id").fetchall(),
+                             [("pilot",), ("surveyor",)])

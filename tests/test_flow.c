@@ -155,10 +155,15 @@ int main(int argc, char **argv)
         expect_pong(fd);
         close(fd);
     }
-    stop_children();
-    waitpid(simulator, NULL, 0);
-    waitpid(server, NULL, 0);
-    simulator = server = 0;
+    /* Let both programs return through main so instrumented builds flush coverage. */
+    int status;
+    check(kill(server, SIGTERM) == 0, "stop server");
+    check(waitpid(server, &status, 0) == server, "wait for server");
+    server = 0;
+    check(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS, "clean server shutdown");
+    check(waitpid(simulator, &status, 0) == simulator, "wait for simulator after disconnect");
+    simulator = 0;
+    check(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE, "simulator exits on disconnect");
     fclose(sim_log);
     fclose(server_log);
     puts("PASS: two clients and simulator, disconnect, queued PONGs and slot reuse");

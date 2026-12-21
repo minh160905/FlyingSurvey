@@ -1,12 +1,14 @@
 """Exercise account and session commands against the built TCP server."""
 
 from contextlib import contextmanager
+import os
 from pathlib import Path
+from select import select
 import socket
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
-
-from smoke_ping import running, wait_for_line
+from time import monotonic
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.client.protocol import (
@@ -14,6 +16,37 @@ from src.client.protocol import (
     ProtoStatus, decode_response_body, encode_account_fields,
 )
 from src.client.transport import TcpClient
+
+
+@contextmanager
+def running(binary, port, *options):
+    with subprocess.Popen(
+        [binary, "--host", "127.0.0.1", "--port", str(port), *options],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    ) as process:
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+def wait_for_line(process, expected):
+    deadline = monotonic() + 10
+    output = bytearray()
+    while expected not in output.splitlines():
+        remaining = deadline - monotonic()
+        if remaining <= 0 or not select([process.stdout], [], [], remaining)[0]:
+            raise TimeoutError(f"Waiting for {expected!r}, got {bytes(output)!r}")
+        chunk = os.read(process.stdout.fileno(), 4096)
+        if not chunk:
+            raise RuntimeError(f"Process exited before {expected!r}: {bytes(output)!r}")
+        output.extend(chunk)
 
 
 @contextmanager

@@ -73,8 +73,8 @@ test-flow: all $(BIN_DIR)/test_flow $(BIN_DIR)/server_short_write
 	./$(BIN_DIR)/test_flow ./$(BIN_DIR)/server ./$(BIN_DIR)/simulator
 	./$(BIN_DIR)/test_flow ./$(BIN_DIR)/server_short_write ./$(BIN_DIR)/simulator
 
-smoke: all
-	$(PYTHON) -B tests/smoke_ping.py ./$(BIN_DIR)/server ./$(BIN_DIR)/simulator
+smoke: all $(BIN_DIR)/test_flow
+	./$(BIN_DIR)/test_flow ./$(BIN_DIR)/server ./$(BIN_DIR)/simulator
 
 test-auth: all
 	$(PYTHON) -B tests/integration_auth.py ./$(BIN_DIR)/server
@@ -82,7 +82,7 @@ test-auth: all
 test-survey: all
 	$(PYTHON) -B tests/integration_survey.py ./$(BIN_DIR)/server ./$(BIN_DIR)/simulator
 
-test-c: $(UNIT_BINS) test-flow smoke test-auth test-survey
+test-c: $(UNIT_BINS) test-flow test-auth test-survey
 	@set -e; for binary in $(UNIT_BINS); do ./$$binary; done
 
 test-python:
