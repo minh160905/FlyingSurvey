@@ -1,4 +1,5 @@
 #include "../src/server/survey_tcp.h"
+#include "../src/server/account_tcp.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -46,6 +47,12 @@ int main(void)
 
     struct survey_tcp svc;
     survey_tcp_init(&svc, &sessions, 2000);
+    struct account_tcp accounts;
+    assert(account_tcp_open(&accounts, ":memory:") == 0);
+    svc.db = accounts.db;
+    assert(sqlite3_exec(svc.db,
+        "INSERT INTO accounts(id,username,password_hash) VALUES(1,'pilot_a','x'),(2,'pilot_b','x')",
+        NULL, NULL, NULL) == SQLITE_OK);
     assert(survey_tcp_is_survey_opcode(PROTO_OP_DEV_ADD));
     assert(!survey_tcp_is_survey_opcode(PROTO_OP_LOGIN));
 
@@ -70,18 +77,42 @@ int main(void)
     /* Waypoint add, list, update, delete. */
     uint8_t wp_body[PROTO_DEVICE_ID_MAX + 12];
     pack_fixed_id(wp_body, "SIM-01");
-    put_u32(wp_body + 32, 1);
+    put_u32(wp_body + 32, 2);
     put_f32(wp_body + 36, 21.0285f);
     put_f32(wp_body + 40, 105.8542f);
     memcpy(hdr.opcode, PROTO_OP_WP_ADD, 4);
     assert(survey_tcp_dispatch(&svc, 10, 100000, &hdr, wp_body, sizeof(wp_body)).status == PROTO_OK);
     assert(survey_tcp_dispatch(&svc, 11, 100000, &hdr, wp_body, sizeof(wp_body)).status == PROTO_ERR_FORBIDDEN);
+    assert(survey_tcp_dispatch(&svc, 10, 100000, &hdr, wp_body, sizeof(wp_body)).status == PROTO_ERR_CONFLICT);
+    put_u32(wp_body + 32, 1);
+    assert(survey_tcp_dispatch(&svc, 10, 100000, &hdr, wp_body, sizeof(wp_body)).status == PROTO_OK);
 
     uint8_t id_body[PROTO_DEVICE_ID_MAX];
     pack_fixed_id(id_body, "SIM-01");
     memcpy(hdr.opcode, PROTO_OP_WP_LIST, 4);
     struct survey_dispatch_result wlist = survey_tcp_dispatch(&svc, 10, 100000, &hdr, id_body, sizeof(id_body));
-    assert(wlist.status == PROTO_OK && strstr(wlist.detail, "1,21.02850,105.85420") != NULL);
+    assert(wlist.status == PROTO_OK);
+    assert(strncmp(wlist.detail, "1,", 2) == 0 && strstr(wlist.detail, ";2,") != NULL);
+    assert(survey_tcp_dispatch(&svc, 11, 100000, &hdr, id_body, sizeof(id_body)).status == PROTO_ERR_FORBIDDEN);
+
+    memcpy(hdr.opcode, PROTO_OP_WP_UPDATE, 4);
+    put_f32(wp_body + 36, 22.0f);
+    assert(survey_tcp_dispatch(&svc, 10, 100000, &hdr, wp_body, sizeof(wp_body)).status == PROTO_OK);
+    assert(sqlite3_exec(svc.db, "CREATE TRIGGER fail_waypoint_insert BEFORE INSERT ON waypoints "
+                        "BEGIN SELECT RAISE(ABORT,'test write failure'); END", NULL, NULL, NULL) == SQLITE_OK);
+    put_f32(wp_body + 36, 23.0f);
+    assert(survey_tcp_dispatch(&svc, 10, 100000, &hdr, wp_body, sizeof(wp_body)).status == PROTO_ERR_INTERNAL);
+    assert(sqlite3_exec(svc.db, "DROP TRIGGER fail_waypoint_insert", NULL, NULL, NULL) == SQLITE_OK);
+    struct schedule_waypoint saved[2];
+    assert(schedule_list_waypoints(&svc.schedules, "SIM-01", saved, 2) == 2);
+    assert(saved[0].latitude == 22.0);
+    schedule_store_init(&svc.schedules);
+    assert(survey_db_load_waypoints(svc.db, &svc.schedules));
+    assert(schedule_list_waypoints(&svc.schedules, "SIM-01", saved, 2) == 2);
+    assert(saved[0].position == 1 && saved[0].latitude == 22.0 && saved[1].position == 2);
+    memcpy(hdr.opcode, PROTO_OP_WP_DELETE, 4);
+    put_u32(wp_body + 32, 2);
+    assert(survey_tcp_dispatch(&svc, 10, 100000, &hdr, wp_body, sizeof(wp_body)).status == PROTO_OK);
 
     /* Power command fails while offline, then succeeds after device sends TELE on fd 25. */
     uint8_t pwr_body[PROTO_DEVICE_ID_MAX + 1];
@@ -101,7 +132,39 @@ int main(void)
     uint8_t tele_wire[PROTO_TELEMETRY_BODY_SIZE];
     assert(proto_encode_telemetry(tele_wire, sizeof(tele_wire), &tele) == sizeof(tele_wire));
     memcpy(hdr.opcode, PROTO_OP_TELEMETRY, 4);
-    assert(survey_tcp_dispatch(&svc, 25, 100000, &hdr, tele_wire, sizeof(tele_wire)).status == PROTO_OK);
+    assert(survey_tcp_dispatch(&svc, 10, 100000, &hdr, tele_wire, sizeof(tele_wire)).status == PROTO_ERR_FORBIDDEN);
+    struct survey_dispatch_result first = survey_tcp_dispatch(&svc, 25, 100000, &hdr, tele_wire, sizeof(tele_wire));
+    assert(first.status == PROTO_OK && first.sync_route);
+    assert(survey_tcp_dispatch(&svc, 26, 100000, &hdr, tele_wire, sizeof(tele_wire)).status == PROTO_ERR_FORBIDDEN);
+    for (size_t i = 0; i < PROTO_REPORT_PAGE_SIZE; ++i) {
+        tele.measured_at++;
+        assert(proto_encode_telemetry(tele_wire, sizeof(tele_wire), &tele) == sizeof(tele_wire));
+        struct survey_dispatch_result saved_report = survey_tcp_dispatch(&svc, 25, 100000, &hdr, tele_wire, sizeof(tele_wire));
+        assert(saved_report.status == PROTO_OK && !saved_report.sync_route);
+    }
+
+    memcpy(hdr.opcode, PROTO_OP_REPORT_LATEST, 4);
+    assert(survey_tcp_dispatch(&svc, 11, 100000, &hdr, id_body, sizeof(id_body)).status == PROTO_ERR_FORBIDDEN);
+    struct survey_dispatch_result latest = survey_tcp_dispatch(&svc, 10, 100000, &hdr, id_body, sizeof(id_body));
+    assert(latest.status == PROTO_OK && latest.report_rows_len == PROTO_REPORT_CURSOR_SIZE + PROTO_TELEMETRY_BODY_SIZE);
+    struct proto_telemetry decoded;
+    assert(proto_decode_telemetry(latest.report_rows + PROTO_REPORT_CURSOR_SIZE,
+                                 PROTO_TELEMETRY_BODY_SIZE, &decoded) == 0);
+    assert(decoded.measured_at == tele.measured_at);
+
+    uint8_t history_body[PROTO_DEVICE_ID_MAX + PROTO_REPORT_CURSOR_SIZE] = {0};
+    pack_fixed_id(history_body, "SIM-01");
+    memcpy(hdr.opcode, PROTO_OP_REPORT_HISTORY, 4);
+    struct survey_dispatch_result page = survey_tcp_dispatch(&svc, 10, 100000, &hdr, history_body, sizeof(history_body));
+    assert(page.status == PROTO_OK && page.report_rows_len == sizeof(page.report_rows));
+    memcpy(history_body + PROTO_DEVICE_ID_MAX, page.report_rows, PROTO_REPORT_CURSOR_SIZE);
+    page = survey_tcp_dispatch(&svc, 10, 100000, &hdr, history_body, sizeof(history_body));
+    assert(page.status == PROTO_OK && page.report_rows_len == PROTO_REPORT_CURSOR_SIZE + PROTO_TELEMETRY_BODY_SIZE);
+    const uint8_t empty_cursor[PROTO_REPORT_CURSOR_SIZE] = {0};
+    assert(memcmp(page.report_rows, empty_cursor, sizeof(empty_cursor)) == 0);
+    assert(proto_decode_telemetry(page.report_rows + PROTO_REPORT_CURSOR_SIZE,
+                                 PROTO_TELEMETRY_BODY_SIZE, &decoded) == 0);
+    assert(decoded.measured_at == 1765500000LL);
 
     memcpy(hdr.opcode, PROTO_OP_DEV_POWER, 4);
     hdr.request_id = 78;
@@ -113,6 +176,7 @@ int main(void)
     assert(survey_tcp_on_disconnect(&svc, 25, failed, 4) == 1);
     assert(failed[0].client_fd == 10 && failed[0].client_request_id == 78);
 
+    assert(sqlite3_close(accounts.db) == SQLITE_OK);
     puts("PASS: survey TCP dispatch for devices, waypoints, control, and telemetry");
     return 0;
 }

@@ -1,5 +1,7 @@
 import tkinter as tk
 import unittest
+from dataclasses import replace
+import struct
 
 from src.client.dashboard import DashboardWindow
 from src.client.protocol import (
@@ -11,6 +13,9 @@ from src.client.protocol import (
     OP_DEV_POWER,
     OP_DEV_UPDATE,
     OP_RESPONSE,
+    OP_REPORT_HISTORY,
+    OP_REPORT_LATEST,
+    OP_REPORT_ROWS,
     OP_TELEMETRY,
     OP_WP_ADD,
     OP_WP_DELETE,
@@ -18,6 +23,7 @@ from src.client.protocol import (
     OP_WP_UPDATE,
     ProtoStatus,
     TelemetryReport,
+    encode_report_history,
     encode_response_body,
     encode_telemetry,
 )
@@ -161,6 +167,81 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("SIM-01", summary)
         self.assertIn("FLYING", summary)
         self.assertIn("AQI 40", summary)
+
+    def test_history_pagination_latest_and_stale_replies(self):
+        report = TelemetryReport("SIM-01", 1764500000, 21.0, 105.0, 70.0, 12.0,
+                                 29.0, 65.0, 40, "FLYING", 90.0, 4400.0)
+        self.win.fetch_reports(OP_REPORT_LATEST)
+        latest = self.client.sent[-1][0]
+        self.win.handle_result(Result(latest, OP_REPORT_ROWS + bytes(8)))
+        self.assertIn("chưa có", self.win.telemetry_summary.get())
+        self.win.fetch_reports(OP_REPORT_LATEST)
+        self.win.handle_result(Result(self.client.sent[-1][0],
+                                      OP_REPORT_ROWS + bytes(8) + encode_telemetry(report)))
+        self.assertIn("FLYING", self.win.telemetry_summary.get())
+
+        self.win.fetch_reports(OP_REPORT_HISTORY)
+        first = self.client.sent[-1][0]
+        self.win.handle_result(Result(
+            first, OP_REPORT_ROWS + struct.pack("!Q", 42) + encode_telemetry(report),
+        ))
+        self.assertEqual(self.win.report_table.get_children(), ("0",))
+        self.assertIn("AQI 40", self.win.history_detail.get())
+        self.win.older_reports.invoke()
+        self.assertEqual(self.client.sent[-1][1:], (OP_REPORT_HISTORY, encode_report_history("SIM-01", 42)))
+        self.win.handle_result(Result(self.client.sent[-1][0], OP_REPORT_ROWS + bytes(8)))
+        self.assertEqual(self.win.report_table.get_children(), ())
+        self.assertTrue(self.win.older_reports.instate(["disabled"]))
+
+        self.win.fetch_reports(OP_REPORT_HISTORY)
+        stale = self.client.sent[-1][0]
+        self.win.device_id.set("SIM-02")
+        self.win.handle_result(Result(stale, OP_REPORT_ROWS + bytes(8) + encode_telemetry(report)))
+        self.assertEqual(self.win.history_rows, [])
+        self.win.fetch_reports(OP_REPORT_HISTORY)
+        current = self.client.sent[-1][0]
+        self.win.handle_result(Result(current, OP_REPORT_ROWS + bytes(8) + encode_telemetry(report)))
+        self.assertIn("không khớp", self.win.status.get())
+        self.win.fetch_reports(OP_REPORT_HISTORY)
+        self.win.handle_result(Result(
+            self.client.sent[-1][0],
+            OP_REPORT_ROWS + bytes(8) + encode_telemetry(replace(report, device_id="SIM-02")),
+        ))
+        self.assertEqual(self.win.history_rows[0].device_id, "SIM-02")
+
+    def test_invalid_input_and_failed_responses(self):
+        self.win.device_id.set("")
+        self.assertFalse(self.win.add_device())
+        self.assertIsNone(self.win.update_device())
+        self.assertFalse(self.win.remove_device())
+        self.assertIsNone(self.win.fetch_device_info())
+        self.assertIsNone(self.win.send_power(False))
+        self.assertIsNone(self.win.fetch_waypoints())
+        self.win.fetch_reports(OP_REPORT_HISTORY)
+        self.assertEqual(self.client.sent, [])
+
+        self.win.device_id.set("SIM-01")
+        self.win.device_name.set("x" * 64)
+        self.assertFalse(self.win.add_device())
+        self.win.wp_pos_text.set("invalid")
+        self.assertIsNone(self.win.save_waypoint())
+        self.assertIsNone(self.win.delete_waypoint())
+        self.assertFalse(self.win.handle_result(Result(99, b"")))
+        self.assertTrue(self.win.handle_result(Result(None, OP_TELEMETRY)))
+        self.assertIn("không hợp lệ", self.win.status.get())
+
+        req = self.win.fetch_device_info()
+        self.win.handle_result(Result(req, OP_RESPONSE))
+        self.assertIn("Phản hồi không hợp lệ", self.win.status.get())
+        req = self.win.fetch_device_info()
+        self.win.handle_result(Result(req, error="Hết thời gian chờ"))
+        self.assertNotIn(req, self.win.pending_requests)
+        self.assertIn("Hết thời gian", self.win.status.get())
+        self.win.fetch_reports(OP_REPORT_LATEST)
+        self.win.handle_result(Result(
+            self.client.sent[-1][0], OP_RESPONSE + encode_response_body(ProtoStatus.FORBIDDEN),
+        ))
+        self.assertIn("Không có quyền", self.win.status.get())
 
 
 if __name__ == "__main__":

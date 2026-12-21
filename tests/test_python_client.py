@@ -5,7 +5,8 @@ import unittest
 from unittest.mock import patch
 
 from src.client.protocol import (
-    OP_LOGIN, OP_LOGOUT, OP_PASSWD, OP_REGISTER, OP_RESPONSE,
+    OP_LOGIN, OP_LOGOUT, OP_PASSWD, OP_REGISTER, OP_REPORT_LATEST,
+    OP_REPORT_ROWS, OP_RESPONSE, encode_device_id,
     ProtoStatus, encode_account_fields, encode_response_body,
 )
 from src.client.transport import TcpClient, encode_frame
@@ -249,3 +250,40 @@ class WindowTest(LoopbackTest):
         peer.sendall(encode_frame(OP_TELEMETRY + struct.pack("!I", 1) + encode_telemetry(report)))
         self.wait_for(root, lambda: "SIM-01" in window.dashboard.telemetry_summary.get())
         self.assertIn("AQI 36", window.dashboard.telemetry_summary.get())
+
+    def test_duplicate_registration_and_expired_dashboard_session(self):
+        root, window = self.make_window()
+        credentials = ("pilot_1", "example_password")
+        window.username.set(credentials[0])
+        window.password.set(credentials[1])
+        window.register_button.invoke()
+        peer = self.connect_peer()
+        self.reply_to_account(peer, root, window, OP_REGISTER, ProtoStatus.CONFLICT, *credentials)
+        self.assertIn("đã tồn tại", window.status.get())
+        window.submit_button.invoke()
+        self.reply_to_account(peer, root, window, OP_LOGIN, ProtoStatus.OK, *credentials)
+
+        with patch("src.client.login.simpledialog.askstring", return_value=None):
+            window.change_password()
+        self.assertIsNone(window.pending_account)
+        with patch("src.client.login.simpledialog.askstring", side_effect=["old", "new", "other"]):
+            window.change_password()
+        self.assertIn("không khớp", window.status.get())
+
+        dashboard = window.dashboard
+        dashboard.fetch_reports(OP_REPORT_LATEST)
+        request_id = dashboard.report_requests[OP_REPORT_LATEST]
+        wire = encode_frame(OP_REPORT_LATEST + struct.pack("!I", request_id) + encode_device_id("SIM-01"))
+        self.assertEqual(read_exact(peer, len(wire)), wire)
+        peer.sendall(encode_frame(OP_REPORT_ROWS + struct.pack("!I", request_id) + bytes(8)))
+        self.wait_for(root, lambda: request_id not in dashboard.pending_requests)
+        self.assertIn("chưa có", dashboard.telemetry_summary.get())
+
+        dashboard.fetch_reports(OP_REPORT_LATEST)
+        request_id = dashboard.report_requests[OP_REPORT_LATEST]
+        wire = encode_frame(OP_REPORT_LATEST + struct.pack("!I", request_id) + encode_device_id("SIM-01"))
+        self.assertEqual(read_exact(peer, len(wire)), wire)
+        peer.sendall(encode_frame(OP_RESPONSE + struct.pack("!I", request_id)
+                                  + encode_response_body(ProtoStatus.UNAUTHORIZED)))
+        self.wait_for(root, lambda: window.dashboard is None)
+        self.assertIn("Phiên đã kết thúc", window.status.get())

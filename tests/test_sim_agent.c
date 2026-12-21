@@ -97,6 +97,41 @@ int main(void)
     assert(strcmp(decoded.device_id, "SIM-01") == 0);
     assert(strcmp(decoded.operating_state, "FLYING") == 0);
 
+    /* A route snapshot replaces the existing route, including an empty route. */
+    uint8_t route[PROTO_DEVICE_ID_MAX + 16] = {0};
+    memcpy(route, "SIM-01", 6);
+    put_f32(route + PROTO_DEVICE_ID_MAX, 21.0f);
+    put_f32(route + PROTO_DEVICE_ID_MAX + 4, 105.0f);
+    put_f32(route + PROTO_DEVICE_ID_MAX + 8, 22.0f);
+    put_f32(route + PROTO_DEVICE_ID_MAX + 12, 106.0f);
+    cmd_len = proto_encode_message(cmd, sizeof(cmd), PROTO_OP_ROUTE_SET, 0, route, sizeof(route));
+    assert(sim_agent_handle_payload(&agent, cmd, cmd_len, reply_frame, sizeof(reply_frame)) == 0);
+    assert(agent.drone.route_len == 2);
+    assert(agent.drone.route[0].latitude == 21.0 && agent.drone.route[1].latitude == 22.0);
+
+    cmd_len = proto_encode_message(cmd, sizeof(cmd), PROTO_OP_ROUTE_SET, 0, route, sizeof(route) - 1);
+    assert(sim_agent_handle_payload(&agent, cmd, cmd_len, reply_frame, sizeof(reply_frame)) == 0);
+    assert(agent.drone.route_len == 2);
+    put_f32(route + PROTO_DEVICE_ID_MAX, 91.0f);
+    cmd_len = proto_encode_message(cmd, sizeof(cmd), PROTO_OP_ROUTE_SET, 0, route, sizeof(route));
+    assert(sim_agent_handle_payload(&agent, cmd, cmd_len, reply_frame, sizeof(reply_frame)) == 0);
+    assert(agent.drone.route[0].latitude == 21.0);
+    cmd_len = proto_encode_message(cmd, sizeof(cmd), PROTO_OP_ROUTE_SET, 0, route, PROTO_DEVICE_ID_MAX);
+    assert(sim_agent_handle_payload(&agent, cmd, cmd_len, reply_frame, sizeof(reply_frame)) == 0);
+    assert(agent.drone.route_len == 0 && agent.drone.state == SIM_STATE_IDLE);
+
+    /* Replies to telemetry are consumed without generating another reply. */
+    cmd_len = proto_encode_response(cmd, sizeof(cmd), 12, PROTO_OK, NULL);
+    assert(sim_agent_handle_payload(&agent, cmd, cmd_len, reply_frame, sizeof(reply_frame)) == 0);
+    put_f32(ctrl_body + PROTO_DEVICE_ID_MAX, 99.0f);
+    cmd_len = proto_encode_message(cmd, sizeof(cmd), PROTO_OP_DEV_CONTROL, 13, ctrl_body, sizeof(ctrl_body));
+    rlen = sim_agent_handle_payload(&agent, cmd, cmd_len, reply_frame, sizeof(reply_frame));
+    assert(rlen > FRAME_HEADER_SIZE && agent.drone.target_speed_m_s == 16.0);
+    pwr_body[PROTO_DEVICE_ID_MAX] = 0;
+    cmd_len = proto_encode_message(cmd, sizeof(cmd), PROTO_OP_DEV_POWER, 14, pwr_body, sizeof(pwr_body));
+    rlen = sim_agent_handle_payload(&agent, cmd, cmd_len, reply_frame, sizeof(reply_frame));
+    assert(rlen > FRAME_HEADER_SIZE && agent.drone.state == SIM_STATE_OFF);
+
     puts("PASS: simulator command execution and periodic telemetry framing");
     return 0;
 }
