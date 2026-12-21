@@ -114,13 +114,14 @@ class DashboardWindow(ttk.Frame):
 
         self.devices: list[str] = []
         self.waypoints: dict[str, list[Waypoint]] = {"SIM-01": []}
+        self.waypoint_request: int | None = None
         self.pending_requests: dict[int, tuple[bytes, str]] = {}
 
         self._build_device_panel()
         self._build_waypoint_panel()
         self._build_telemetry_panel()
 
-        self.device_trace = self.device_id.trace_add("write", self.clear_reports)
+        self.device_trace = self.device_id.trace_add("write", self.on_device_changed)
         self.bind("<Destroy>", self._on_destroy)
 
     def _build_device_panel(self):
@@ -192,6 +193,30 @@ class DashboardWindow(ttk.Frame):
             side="left", padx=(0, 4)
         )
         ttk.Button(wp_row, text="Tải lịch bay", command=self.fetch_waypoints).pack(side="left")
+
+        columns = ("position", "latitude", "longitude")
+        self.waypoint_table = ttk.Treeview(frame, columns=columns, show="headings", height=4)
+        for column, heading, width in zip(columns, ("Thứ tự", "Vĩ độ", "Kinh độ"), (65, 90, 90)):
+            self.waypoint_table.heading(column, text=heading)
+            self.waypoint_table.column(column, width=width, anchor="e", stretch=column != "position")
+        self.waypoint_table.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=self.waypoint_table.yview)
+        scrollbar.grid(row=4, column=2, sticky="ns", pady=(8, 0))
+        self.waypoint_table.configure(yscrollcommand=scrollbar.set)
+        frame.rowconfigure(4, weight=1)
+
+    def show_waypoints(self, waypoints):
+        for row in self.waypoint_table.get_children():
+            self.waypoint_table.delete(row)
+        for waypoint in waypoints:
+            self.waypoint_table.insert("", "end", values=(
+                waypoint.position, f"{waypoint.latitude:.5f}", f"{waypoint.longitude:.5f}",
+            ))
+
+    def on_device_changed(self, *_):
+        self.waypoint_request = None
+        self.show_waypoints([])
+        self.clear_reports()
 
     def _build_telemetry_panel(self):
         frame = ttk.LabelFrame(self, text="Báo cáo môi trường & Trạng thái", padding=10)
@@ -416,13 +441,16 @@ class DashboardWindow(ttk.Frame):
             self.status.set(str(exc))
             return None
         req_id = self._send(OP_WP_LIST, body, dev_id)
+        self.waypoint_request = req_id
         self.status.set(f"Đang tải lịch bay của {dev_id} (#{req_id})…")
         return req_id
 
     def handle_result(self, result):
         """Process a Result from TcpClient for dashboard requests or telemetry frames."""
         if result.error:
-            self.pending_requests.pop(result.request_id, None)
+            pending = self.pending_requests.pop(result.request_id, None)
+            if pending and pending[0] == OP_WP_LIST and result.request_id != self.waypoint_request:
+                return True
             self.status.set(result.error)
             return True
         if len(result.payload) < 4:
@@ -439,6 +467,8 @@ class DashboardWindow(ttk.Frame):
             return False
 
         req_op, dev_id = self.pending_requests.pop(result.request_id)
+        if req_op == OP_WP_LIST and result.request_id != self.waypoint_request:
+            return True
         if req_op in (OP_REPORT_LATEST, OP_REPORT_HISTORY):
             if self.report_requests.get(req_op) != result.request_id:
                 return True
@@ -470,12 +500,20 @@ class DashboardWindow(ttk.Frame):
             if req_op == OP_DEV_DELETE:
                 self.waypoints.pop(dev_id, None)
                 if dev_id == self.device_id.get().strip():
-                    self.clear_reports()
+                    self.on_device_changed()
             self.fetch_devices()
         elif req_op == OP_WP_LIST:
-            wps = parse_waypoint_list(dev_id, resp.detail)
+            try:
+                wps = parse_waypoint_list(dev_id, resp.detail)
+            except ValueError as exc:
+                self.status.set(f"Lịch bay không hợp lệ: {exc}")
+                return True
             self.waypoints[dev_id] = wps
-            self.status.set(f"Đã tải {len(wps)} chặng bay của {dev_id}.")
+            self.show_waypoints(wps)
+            self.status.set(f"Đã tải {len(wps)} chặng bay của {dev_id}."
+                            if wps else f"Thiết bị {dev_id} chưa có chặng bay.")
+        elif req_op in (OP_WP_ADD, OP_WP_UPDATE, OP_WP_DELETE) and dev_id == self.device_id.get().strip():
+            self.fetch_waypoints()
         elif req_op == OP_DEV_GET and resp.detail:
             self.status.set(f"Thông tin thiết bị: {resp.detail}")
         else:
