@@ -132,6 +132,40 @@ int main(void)
     rlen = sim_agent_handle_payload(&agent, cmd, cmd_len, reply_frame, sizeof(reply_frame));
     assert(rlen > FRAME_HEADER_SIZE && agent.drone.state == SIM_STATE_OFF);
 
+    /* 4. PING (4B and 8B), WADD (add + replace + wrong device), DPWR/DCTL NOT_FOUND & LOW_BATTERY */
+    assert(sim_agent_handle_payload(&agent, (const uint8_t *)"PING", 4, reply_frame, sizeof(reply_frame)) == 8);
+    uint8_t tagged_ping[8] = {'P', 'I', 'N', 'G', 0, 0, 0, 7};
+    assert(sim_agent_handle_payload(&agent, tagged_ping, 8, reply_frame, sizeof(reply_frame)) == 12);
+
+    uint8_t wp_body[PROTO_DEVICE_ID_MAX + 12] = {0};
+    memcpy(wp_body, "SIM-01", 6);
+    put_u32(wp_body + 32, 1);
+    put_f32(wp_body + 36, 21.0285f);
+    put_f32(wp_body + 40, 105.8542f);
+    cmd_len = proto_encode_message(cmd, sizeof(cmd), PROTO_OP_WP_ADD, 15, wp_body, sizeof(wp_body));
+    assert(sim_agent_handle_payload(&agent, cmd, cmd_len, reply_frame, sizeof(reply_frame)) > 0);
+    assert(agent.drone.route_len == 1);
+    put_f32(wp_body + 36, 21.0300f);
+    cmd_len = proto_encode_message(cmd, sizeof(cmd), PROTO_OP_WP_ADD, 16, wp_body, sizeof(wp_body));
+    assert(sim_agent_handle_payload(&agent, cmd, cmd_len, reply_frame, sizeof(reply_frame)) > 0);
+    assert(agent.drone.route_len == 1);
+    memcpy(wp_body, "OTHER\0", 6);
+    cmd_len = proto_encode_message(cmd, sizeof(cmd), PROTO_OP_WP_ADD, 17, wp_body, sizeof(wp_body));
+    assert(sim_agent_handle_payload(&agent, cmd, cmd_len, reply_frame, sizeof(reply_frame)) > 0);
+
+    memcpy(pwr_body, "OTHER\0", 6);
+    cmd_len = proto_encode_message(cmd, sizeof(cmd), PROTO_OP_DEV_POWER, 18, pwr_body, sizeof(pwr_body));
+    assert(sim_agent_handle_payload(&agent, cmd, cmd_len, reply_frame, sizeof(reply_frame)) > 0);
+    memcpy(ctrl_body, "OTHER\0", 6);
+    cmd_len = proto_encode_message(cmd, sizeof(cmd), PROTO_OP_DEV_CONTROL, 19, ctrl_body, sizeof(ctrl_body));
+    assert(sim_agent_handle_payload(&agent, cmd, cmd_len, reply_frame, sizeof(reply_frame)) > 0);
+
+    agent.drone.battery_pct = 0.0;
+    memcpy(pwr_body, "SIM-01", 6);
+    pwr_body[PROTO_DEVICE_ID_MAX] = 1;
+    cmd_len = proto_encode_message(cmd, sizeof(cmd), PROTO_OP_DEV_POWER, 20, pwr_body, sizeof(pwr_body));
+    assert(sim_agent_handle_payload(&agent, cmd, cmd_len, reply_frame, sizeof(reply_frame)) > 0);
+
     puts("PASS: simulator command execution and periodic telemetry framing");
     return 0;
 }

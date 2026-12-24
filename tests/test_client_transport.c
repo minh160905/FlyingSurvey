@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 static void send_all(int fd, const uint8_t *buf, size_t len)
@@ -49,24 +50,8 @@ static int open_listener(uint16_t *out_port)
     return fd;
 }
 
-struct mock_ctx {
-    int listener;
-};
-
-static void *mock_server_fragmented_and_tele(void *arg)
+static void send_sample_tele(int peer)
 {
-    struct mock_ctx *ctx = arg;
-    int peer = accept(ctx->listener, NULL, NULL);
-    assert(peer >= 0);
-
-    /* Read first PING (4B len + 8B header = 12B) */
-    uint8_t req[12];
-    recv_exact(peer, req, sizeof(req));
-    struct proto_header hdr;
-    assert(proto_decode_message(req + 4, 8, &hdr, NULL, NULL) == 0);
-    assert(memcmp(hdr.opcode, PROTO_OP_PING, 4) == 0);
-
-    /* Send an unsolicited TELE frame first, then a stale reply, then fragmented matching PONG. */
     struct proto_telemetry t = {
         .measured_at = 1765500000,
         .latitude = 21.0285,
@@ -88,25 +73,50 @@ static void *mock_server_fragmented_and_tele(void *arg)
     size_t plen = proto_encode_message(payload, sizeof(payload), PROTO_OP_TELEMETRY, 0, tbody, sizeof(tbody));
     size_t wlen = frame_encode(wire, sizeof(wire), payload, plen);
     send_all(peer, wire, wlen);
+}
+
+struct mock_ctx {
+    int listener;
+};
+
+static void *mock_server_fragmented_and_tele(void *arg)
+{
+    struct mock_ctx *ctx = arg;
+    int peer = accept(ctx->listener, NULL, NULL);
+    assert(peer >= 0);
+
+    uint8_t req[12];
+    recv_exact(peer, req, sizeof(req));
+    struct proto_header hdr;
+    assert(proto_decode_message(req + 4, 8, &hdr, NULL, NULL) == 0);
+    assert(memcmp(hdr.opcode, PROTO_OP_PING, 4) == 0);
+
+    send_sample_tele(peer);
 
     /* Stale reply with wrong request_id */
-    plen = proto_encode_message(payload, sizeof(payload), PROTO_OP_PONG, 9999, NULL, 0);
-    wlen = frame_encode(wire, sizeof(wire), payload, plen);
+    uint8_t payload[256], wire[256];
+    size_t plen = proto_encode_message(payload, sizeof(payload), PROTO_OP_PONG, 9999, NULL, 0);
+    size_t wlen = frame_encode(wire, sizeof(wire), payload, plen);
     send_all(peer, wire, wlen);
 
     /* Matching reply split across two writes */
     plen = proto_encode_message(payload, sizeof(payload), PROTO_OP_PONG, hdr.request_id, NULL, 0);
     wlen = frame_encode(wire, sizeof(wire), payload, plen);
     send_all(peer, wire, 3);
-    struct timespec pause_ts = {.tv_nsec = 30000000L};
+    struct timespec pause_ts = {.tv_nsec = 25000000L};
     nanosleep(&pause_ts, NULL);
     send_all(peer, wire + 3, wlen - 3);
+
+    /* Push another unsolicited TELE after a short delay while client is idle */
+    nanosleep(&pause_ts, NULL);
+    nanosleep(&pause_ts, NULL);
+    send_sample_tele(peer);
 
     /* Read second PING, then close abruptly to test disconnect + reconnect */
     recv_exact(peer, req, sizeof(req));
     close(peer);
 
-    /* Accept reconnected client and answer third PING */
+    /* Accept reconnected client, answer third PING, then send invalid short frame */
     peer = accept(ctx->listener, NULL, NULL);
     assert(peer >= 0);
     recv_exact(peer, req, sizeof(req));
@@ -115,6 +125,18 @@ static void *mock_server_fragmented_and_tele(void *arg)
     wlen = frame_encode(wire, sizeof(wire), payload, plen);
     send_all(peer, wire, wlen);
 
+    /* Read fourth PING and send a malformed 3-byte frame (< PROTO_HEADER_SIZE) */
+    recv_exact(peer, req, sizeof(req));
+    const uint8_t bad_frame[] = {0, 0, 0, 3, 'B', 'A', 'D'};
+    send_all(peer, bad_frame, sizeof(bad_frame));
+    close(peer);
+
+    /* Accept one more connection and send invalid wire length (0) */
+    peer = accept(ctx->listener, NULL, NULL);
+    assert(peer >= 0);
+    recv_exact(peer, req, sizeof(req));
+    const uint8_t zero_len[] = {0, 0, 0, 0};
+    send_all(peer, zero_len, sizeof(zero_len));
     close(peer);
     return NULL;
 }
@@ -139,12 +161,25 @@ static void test_transport_flow(void)
     client_transport_init(&tr, "127.0.0.1", port, 2000);
     int tele_seen = 0;
     client_transport_set_telemetry_cb(&tr, on_tele, &tele_seen);
+    assert(client_transport_fd(&tr) == -1);
+    assert(client_transport_poll_unsolicited(&tr, 10) == CLIENT_TR_ERR_DISCONNECTED);
 
     struct client_reply reply;
     assert(client_transport_request(&tr, PROTO_OP_PING, NULL, 0, &reply) == CLIENT_TR_OK);
     assert(memcmp(reply.opcode, PROTO_OP_PONG, 4) == 0);
-    assert(tele_seen == 1);
+    assert(tele_seen >= 1);
     assert(client_transport_is_connected(&tr));
+    assert(client_transport_fd(&tr) >= 0);
+    /* Connect when already connected is a no-op */
+    assert(client_transport_connect(&tr) == CLIENT_TR_OK);
+
+    /* Poll idle unsolicited TELE */
+    if (tele_seen < 2) {
+        assert(client_transport_poll_unsolicited(&tr, 300) == CLIENT_TR_OK);
+    }
+    assert(tele_seen == 2);
+    /* Poll with nothing available returns OK (timeout absorbed) */
+    assert(client_transport_poll_unsolicited(&tr, 10) == CLIENT_TR_OK);
 
     /* Second request hits server disconnect */
     assert(client_transport_request(&tr, PROTO_OP_PING, NULL, 0, &reply) == CLIENT_TR_ERR_DISCONNECTED);
@@ -153,6 +188,13 @@ static void test_transport_flow(void)
     /* Third request auto-reconnects and succeeds */
     assert(client_transport_request(&tr, PROTO_OP_PING, NULL, 0, &reply) == CLIENT_TR_OK);
     assert(memcmp(reply.opcode, PROTO_OP_PONG, 4) == 0);
+
+    /* Fourth request receives malformed payload (< 8 bytes) -> protocol error */
+    assert(client_transport_request(&tr, PROTO_OP_PING, NULL, 0, &reply) == CLIENT_TR_ERR_PROTOCOL);
+    assert(!client_transport_is_connected(&tr));
+
+    /* Fifth request receives zero-length frame header -> protocol error */
+    assert(client_transport_request(&tr, PROTO_OP_PING, NULL, 0, &reply) == CLIENT_TR_ERR_PROTOCOL);
 
     client_transport_disconnect(&tr);
     pthread_join(th, NULL);
@@ -166,7 +208,7 @@ static void *mock_server_timeout(void *arg)
     assert(peer >= 0);
     uint8_t req[12];
     recv_exact(peer, req, sizeof(req));
-    struct timespec ts = {.tv_nsec = 450000000L};
+    struct timespec ts = {.tv_nsec = 350000000L};
     nanosleep(&ts, NULL);
     close(peer);
     return NULL;
@@ -188,7 +230,27 @@ static void test_transport_timeout_and_errors(void)
     pthread_join(th, NULL);
     close(listener);
 
-    for (int e = CLIENT_TR_OK; e <= CLIENT_TR_ERR_PROTOCOL; ++e) {
+    /* Invalid port, refused connection, invalid arguments, oversized body */
+    client_transport_init(&tr, NULL, 0, 0);
+    assert(client_transport_connect(&tr) == CLIENT_TR_ERR_INVALID);
+    assert(client_transport_request(&tr, PROTO_OP_PING, NULL, 0, &reply) == CLIENT_TR_ERR_INVALID);
+    assert(client_transport_request(NULL, PROTO_OP_PING, NULL, 0, &reply) == CLIENT_TR_ERR_INVALID);
+
+    /* Connect to closed port -> CLIENT_TR_ERR_CONNECT */
+    uint16_t closed_port = 0;
+    int tmp = open_listener(&closed_port);
+    close(tmp);
+    client_transport_init(&tr, "127.0.0.1", closed_port, 500);
+    assert(client_transport_connect(&tr) == CLIENT_TR_ERR_CONNECT);
+
+    /* Oversized body fails encode */
+    client_transport_init(&tr, "127.0.0.1", closed_port, 500);
+    static uint8_t huge[FRAME_MAX_PAYLOAD + 16];
+    tr.fd = 9999; /* force past connect to hit encode check */
+    assert(client_transport_request(&tr, PROTO_OP_PING, huge, sizeof(huge), &reply) == CLIENT_TR_ERR_INVALID);
+    tr.fd = -1;
+
+    for (int e = CLIENT_TR_OK; e <= CLIENT_TR_ERR_PROTOCOL + 1; ++e) {
         assert(client_transport_error_vi((enum client_transport_err)e)[0] != '\0');
     }
 }

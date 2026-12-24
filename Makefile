@@ -108,7 +108,7 @@ load-test: all $(BIN_DIR)/load_survey
 	./$(BIN_DIR)/load_survey --server ./$(BIN_DIR)/server --simulators 15 --clients 8 --duration 10
 
 test-c: $(UNIT_BINS) test-flow test-auth test-survey
-	@set -e; for binary in $(UNIT_BINS); do ./$$binary; done
+	@set -e; for binary in $(UNIT_BINS); do CLIENT_BIN=./$(BIN_DIR)/client ./$$binary; done
 
 test: coverage-c
 
