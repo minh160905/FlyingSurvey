@@ -59,7 +59,7 @@ $(BIN_DIR)/test_session: $(OBJ_DIR)/src/server/session.o
 $(BIN_DIR)/test_devices: $(OBJ_DIR)/src/server/devices.o
 $(BIN_DIR)/test_schedule: $(OBJ_DIR)/src/server/schedule.o
 $(BIN_DIR)/test_router: $(OBJ_DIR)/src/server/router.o
-$(BIN_DIR)/test_survey_tcp: $(addprefix $(OBJ_DIR)/src/server/,survey_tcp.o survey_db.o devices.o schedule.o router.o session.o) $(OBJ_DIR)/src/common/protocol.o
+$(BIN_DIR)/test_survey_tcp: $(filter-out $(OBJ_DIR)/src/server/main.o,$(SERVER_OBJECTS))
 $(BIN_DIR)/test_telemetry: $(OBJ_DIR)/src/simulator/telemetry.o $(OBJ_DIR)/src/common/protocol.o
 $(BIN_DIR)/test_sim_agent: $(addprefix $(OBJ_DIR)/src/simulator/,agent.o telemetry.o) $(addprefix $(OBJ_DIR)/,$(COMMON:.c=.o))
 $(BIN_DIR)/test_client_codec: $(OBJ_DIR)/src/client/codec.o $(OBJ_DIR)/src/common/protocol.o
