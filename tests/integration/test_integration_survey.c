@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
-#include "../src/client/codec.h"
-#include "../src/client/transport.h"
+#include "../../src/client/codec.h"
+#include "../../src/client/transport.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -170,11 +170,46 @@ static void wait_for_state(struct client_transport *tr, const char *device_id,
     assert(0 && "Expected telemetry state was not reported in time");
 }
 
+static void expect_nonzero_exit(const char *binary, char *const args[])
+{
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        freopen("/dev/null", "w", stdout);
+        freopen("/dev/null", "w", stderr);
+        execv(binary, args);
+        _exit(127);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) != 0);
+}
+
 int main(int argc, char *argv[])
 {
     assert(argc == 3);
     atexit(cleanup_all);
     alarm(60);
+
+    /* Exercise CLI validation and connect-failure paths for server and simulator. */
+    char *srv_no_args[] = {argv[1], NULL};
+    char *srv_bad_port[] = {argv[1], "--port", "99999", NULL};
+    char *srv_bad_host[] = {argv[1], "--host", "999.999.999.999", "--port", "9000", NULL};
+    expect_nonzero_exit(argv[1], srv_no_args);
+    expect_nonzero_exit(argv[1], srv_bad_port);
+    expect_nonzero_exit(argv[1], srv_bad_host);
+
+    uint16_t closed_port = pick_free_port();
+    char closed_port_str[16];
+    snprintf(closed_port_str, sizeof(closed_port_str), "%u", (unsigned)closed_port);
+    char *sim_no_args[] = {argv[2], NULL};
+    char *sim_bad_port[] = {argv[2], "--port", "0", NULL};
+    char *sim_bad_host[] = {argv[2], "--host", "bad_ip", "--port", "9000", NULL};
+    char *sim_refused[] = {argv[2], "--host", "127.0.0.1", "--port", closed_port_str, NULL};
+    expect_nonzero_exit(argv[2], sim_no_args);
+    expect_nonzero_exit(argv[2], sim_bad_port);
+    expect_nonzero_exit(argv[2], sim_bad_host);
+    expect_nonzero_exit(argv[2], sim_refused);
 
     char dir_tmpl[] = "/tmp/flying_survey_e2e_XXXXXX";
     assert(mkdtemp(dir_tmpl) != NULL);

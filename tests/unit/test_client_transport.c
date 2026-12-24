@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
-#include "../src/client/transport.h"
-#include "../src/common/frame.h"
-#include "../src/common/protocol.h"
+#include "../../src/client/transport.h"
+#include "../../src/common/frame.h"
+#include "../../src/common/protocol.h"
 
 #ifdef NDEBUG
 #undef NDEBUG

@@ -1,5 +1,5 @@
-#include "../src/server/survey_tcp.h"
-#include "../src/server/account_tcp.h"
+#include "../../src/server/survey_tcp.h"
+#include "../../src/server/account_tcp.h"
 
 #ifdef NDEBUG
 #undef NDEBUG

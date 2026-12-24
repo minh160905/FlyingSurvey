@@ -1,4 +1,4 @@
-#include "../src/client/codec.h"
+#include "../../src/client/codec.h"
 
 #ifdef NDEBUG
 #undef NDEBUG

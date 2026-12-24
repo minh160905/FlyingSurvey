@@ -1,4 +1,4 @@
-#include "../src/simulator/agent.h"
+#include "../../src/simulator/agent.h"
 
 #ifdef NDEBUG
 #undef NDEBUG

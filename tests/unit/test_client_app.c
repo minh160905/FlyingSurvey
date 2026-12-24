@@ -1,8 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
-#include "../src/client/cli.h"
-#include "../src/client/client_app.h"
-#include "../src/common/frame.h"
-#include "../src/common/protocol.h"
+#include "../../src/client/cli.h"
+#include "../../src/client/client_app.h"
+#include "../../src/common/frame.h"
+#include "../../src/common/protocol.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -424,10 +424,33 @@ static void test_cli_full_menu_and_binary(void)
     close(listener);
 }
 
+static void test_client_app_disconnect_paths(void)
+{
+    uint16_t closed_port = 0;
+    int tmp = open_listener(&closed_port);
+    close(tmp);
+
+    struct client_app app;
+    client_app_init(&app, "127.0.0.1", closed_port, 500);
+    assert(!client_app_ping(&app));
+    assert(!client_app_register(&app, "pilot_1", "password123"));
+    assert(!client_app_login(&app, "pilot_1", "password123"));
+
+    /* Simulate active session losing connection on RESP, RROW, PING, and LOGOUT */
+    app.logged_in = true;
+    strcpy(app.username, "pilot_1");
+    assert(!client_app_list_devices(&app));
+    assert(!client_app_fetch_latest_report(&app, "SIM-01"));
+    assert(!client_app_logout(&app));
+    assert(!app.logged_in);
+    client_app_close(&app);
+}
+
 int main(void)
 {
     test_client_app_operations_and_errors();
     test_cli_full_menu_and_binary();
+    test_client_app_disconnect_paths();
     puts("PASS: client_app operations, error paths, and full CLI workflow");
     return 0;
 }

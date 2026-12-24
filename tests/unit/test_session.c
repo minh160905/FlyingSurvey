@@ -1,4 +1,4 @@
-#include "../src/server/session.h"
+#include "../../src/server/session.h"
 
 #ifdef NDEBUG
 #undef NDEBUG

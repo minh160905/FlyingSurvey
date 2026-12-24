@@ -1,4 +1,4 @@
-#include "../src/common/protocol.h"
+#include "../../src/common/protocol.h"
 
 #ifdef NDEBUG
 #undef NDEBUG

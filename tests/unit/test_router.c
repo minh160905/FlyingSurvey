@@ -1,4 +1,4 @@
-#include "../src/server/router.h"
+#include "../../src/server/router.h"
 
 #ifdef NDEBUG
 #undef NDEBUG

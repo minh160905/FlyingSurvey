@@ -1,8 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
-#include "../src/client/codec.h"
-#include "../src/client/transport.h"
-#include "../src/common/frame.h"
-#include "../src/common/protocol.h"
+#include "../../src/client/codec.h"
+#include "../../src/client/transport.h"
+#include "../../src/common/frame.h"
+#include "../../src/common/protocol.h"
 
 #include <arpa/inet.h>
 #include <getopt.h>
@@ -328,5 +328,9 @@ int main(int argc, char *argv[])
     free(cli_threads);
     unlink(db_path);
     rmdir(dir_tmpl);
+    if (!total_reqs || !total_reports || sqlite_reports != (long long)total_reports) {
+        fprintf(stderr, "Load test failed: missing requests or incomplete SQLite telemetry\n");
+        return EXIT_FAILURE;
+    }
     return total_errors == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

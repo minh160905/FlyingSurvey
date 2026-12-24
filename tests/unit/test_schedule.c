@@ -1,4 +1,4 @@
-#include "../src/server/schedule.h"
+#include "../../src/server/schedule.h"
 
 #ifdef NDEBUG
 #undef NDEBUG

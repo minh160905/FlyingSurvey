@@ -1,4 +1,4 @@
-#include "../src/server/accounts.h"
+#include "../../src/server/accounts.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

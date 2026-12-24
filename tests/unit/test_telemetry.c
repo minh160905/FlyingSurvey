@@ -1,4 +1,4 @@
-#include "../src/simulator/telemetry.h"
+#include "../../src/simulator/telemetry.h"
 
 #ifdef NDEBUG
 #undef NDEBUG

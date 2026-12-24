@@ -1,4 +1,4 @@
-#include "../src/server/devices.h"
+#include "../../src/server/devices.h"
 
 #ifdef NDEBUG
 #undef NDEBUG

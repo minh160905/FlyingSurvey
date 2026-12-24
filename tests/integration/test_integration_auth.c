@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
-#include "../src/client/codec.h"
-#include "../src/client/transport.h"
+#include "../../src/client/codec.h"
+#include "../../src/client/transport.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
